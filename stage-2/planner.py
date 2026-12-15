@@ -1,9 +1,10 @@
 """Choose distinct upgrades by estimated avoidable risk before the next window."""
 from heapq import nlargest
-from itertools import accumulate
+from itertools import accumulate, groupby
+from operator import itemgetter
 
-from contract import fields, require, check_version
-from versions import ECOSYSTEMS, key, version
+from contract import require, check_version
+from versions import ECOSYSTEMS, version
 
 
 def urgency(a, day):
@@ -108,28 +109,46 @@ def slot_id(did, name, v):
     return (did if name[0] == "plain" else ""), name, v
 
 
-def validate_plan(fleet, day, slots, recorded):
-    """Verify feasibility against the inventory as it stood at plan time."""
-    require(type(recorded) is list)
-    used, charged = set(), set()
-    for row in recorded:
-        fields(row, ("deployment_id", "ecosystem", "package", "version"))
-        did, name, target = row["deployment_id"], key(row), row["version"]
-        require(type(did) is str and name[0] in ECOSYSTEMS and type(name[1]) is str)
-        require(did in fleet.running and name in fleet.running[did])
-        require(fleet.windowed(did, day) and (did, name) not in used)
-        package = fleet.catalog[name]
-        order = check_version(name[0], target)
-        require(package.releases.get(order) == target and target not in package.yanked)
-        require(order > version(name[0], fleet.running[did][name]))
-        used.add((did, name))
-        charged.add(slot_id(did, name, target))
+def compact(upgrades):
+    """Encode a consecutive run of identical targets once, preserving row order."""
+    identity = itemgetter("ecosystem", "package", "version")
+    return [[eco, package, v, [r["deployment_id"] for r in rows]]
+            for (eco, package, v), rows in groupby(upgrades, identity)]
+
+
+def restore_plan(fleet, day, slots, groups):
+    """Verify recorded slots against the inventory as it stood at plan time."""
+    require(type(groups) is list)
+    eligible = {did for did in fleet.running if fleet.windowed(did, day)}
+    used = set()
+    charged = set()
+    rows = []
+    for group in groups:
+        require(type(group) is list and len(group) == 4)
+        eco, package, target, members = group
+        require(eco in ECOSYSTEMS and type(package) is str)
+        name = eco, package
+        require(name in fleet.catalog and type(members) is list and members)
+        catalog = fleet.catalog[name]
+        order = check_version(eco, target)
+        require(catalog.releases.get(order) == target and target not in catalog.yanked)
+        for did in members:
+            require(type(did) is str and did in eligible and (did, name) not in used)
+            current = fleet.running[did].get(name)
+            require(current is not None and order > version(eco, current))
+            used.add((did, name))
+            charged.add(slot_id(did, name, target))
+            rows.append(dict(deployment_id=did, ecosystem=eco, package=package, version=target))
     require(len(charged) <= slots)
-    if len(charged) == slots:
-        return
+    if len(charged) < slots:
+        check_remaining(fleet, eligible, used)
+    return rows
+
+
+def check_remaining(fleet, eligible, used):
     checked = set()
     for did, running in fleet.running.items():
-        if not fleet.windowed(did, day):
+        if did not in eligible:
             continue
         for name, v in running.items():
             if (did, name) in used or (name, v) in checked:

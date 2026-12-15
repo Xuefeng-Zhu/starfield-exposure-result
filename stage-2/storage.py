@@ -11,6 +11,7 @@ from contextlib import contextmanager
 
 from contract import Failure, decode, fields, require, reset, number
 from fleet import Fleet
+from planner import compact
 
 
 def encode(data):
@@ -76,7 +77,7 @@ def legacy_plan(path, body, plan):
         require(type(plan) is list)
         for u in plan:
             fields(u, ("deployment_id", "package", "version"))
-        return [dict(u, ecosystem="plain") for u in plan]
+        return compact(dict(u, ecosystem="plain") for u in plan)
 
 
 def old_record(value):
@@ -103,7 +104,7 @@ def replay(events):
         if legacy:
             plan = legacy_plan(path, body, plan)
         response, fresh = fleet.submit(who, key, path, body, plan)
-        require(fresh and plan == selected(response))
+        require(fresh and (plan is not None) == ("plan" in response[1]))
         if legacy:
             status, data = response
             fleet.replies[who, key] = path, body, (status, old_record(data))
@@ -114,7 +115,8 @@ def replay(events):
 
 def selected(response):
     # The chosen targets are durable facts. Never choose again on recovery.
-    return response[1].get("plan", {}).get("upgrades")
+    if "plan" in response[1]:
+        return compact(response[1]["plan"]["upgrades"])
 
 
 class Access:

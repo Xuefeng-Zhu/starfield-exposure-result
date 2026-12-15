@@ -5,7 +5,7 @@ from operator import itemgetter
 from catalog import Package
 from versions import ECOSYSTEMS, key
 from contract import Failure, ID, require, route, mutation
-from planner import upgrades, validate_plan
+from planner import upgrades, restore_plan
 
 
 def conflict(if_true, code):
@@ -42,6 +42,7 @@ class Fleet:
         self.planned = set()
         self.replies = {}
         self.totals = {}
+        self.page_index = {}
         if initial is not None:
             for role in ("feed", "scanner", "ops"):
                 self.rotate(role, initial[role + "_token"])
@@ -168,6 +169,7 @@ class Fleet:
                 if name in versions and aid in package.coverage[versions[name]]:
                     self.open[did][aid] = (day, day + allowance(a["severity"]))
                     self.totals.pop(did, None)
+                    self.page_index.pop(did, None)
             return 201, {"advisory": a}
         if op == "exploited":
             a = self.advisories[uid]
@@ -180,7 +182,7 @@ class Fleet:
             if recorded is None:
                 recorded = upgrades(self, day, b["slots"])
             else:
-                validate_plan(self, day, b["slots"], recorded)
+                recorded = restore_plan(self, day, b["slots"], recorded)
             plan = dict(b, upgrades=recorded)
             self.planned.add(day)
             return 201, {"plan": plan}
@@ -212,6 +214,8 @@ class Fleet:
             coverage = self.catalog[name].coverage
             old = coverage.get(previous.get(name), frozenset())
             new = coverage.get(versions.get(name), frozenset())
+            if old != new:
+                self.page_index.pop(did, None)
             for aid in old - new:
                 del held[aid]
             for aid in new - old:
@@ -245,12 +249,15 @@ class Fleet:
         for did in ([only] if only else self.deployments):
             if did < after[0] or not self.visible(who, did):
                 continue
-            for aid in sorted(self.open[did]):
+            if did not in self.page_index:
+                ordered = {None: sorted(self.open[did])}
+                for aid in ordered[None]:
+                    ordered.setdefault(self.advisories[aid]["ecosystem"], []).append(aid)
+                self.page_index[did] = ordered
+            for aid in self.page_index[did].get(eco, ()):
                 if (did, aid) <= after:
                     continue
                 a = self.advisories[aid]
-                if eco is not None and a["ecosystem"] != eco:
-                    continue
                 if len(rows) == limit:
                     return {"exposures": rows, "has_more": True}
                 opened, due = self.open[did][aid]
