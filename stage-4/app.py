@@ -921,7 +921,7 @@ def handle(method, path, query, headers, raw):
             seen.add(k); norm.append({"ecosystem":eco,"package":p["package"],"version":p["version"]})
         key=idem_key()
         def fn():
-            if body["day"]<get_maxday(c)-14: E409("stale_time")
+            if body["day"]<get_maxday(c)-14 or body["day"]<get_floor(c): E409("stale_time")
             for e in norm:
                 if not find_release(c,e["ecosystem"],e["package"],e["version"]): E409("unknown_release")
             pkgs=sorted(norm,key=lambda x:(x["ecosystem"],x["package"]))
