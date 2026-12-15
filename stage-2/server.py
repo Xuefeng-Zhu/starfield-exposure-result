@@ -1,11 +1,15 @@
 """HTTP transport. Only the public test routes can replace or export the journal."""
 import os
+from pathlib import Path
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, unquote, urlsplit
 
 from contract import Failure, decode, require, reset
 from fleet import Fleet
 from storage import Store, encode, export, header
+
+
+DASHBOARD = Path(__file__).with_name("dashboard.html").read_bytes()
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -42,6 +46,8 @@ class Handler(BaseHTTPRequestHandler):
         store = self.server.store
         auth = self.single("Authorization")
         if self.command == "GET":
+            if path == "/dashboard":
+                return 200, DASHBOARD
             if path == "/health":
                 return 200, {"status": "ok"}
             if path == "/_test/export":
@@ -73,10 +79,12 @@ class Handler(BaseHTTPRequestHandler):
             status, result = self.dispatch()
         except Failure as exc:
             status, result = exc.response()
-        data = encode(result) if result is not None else b""
+        html = result is DASHBOARD
+        data = DASHBOARD if html else encode(result) if result is not None else b""
         self.send_response(status)
         if data:
-            self.send_header("Content-Type", "application/json")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Type", "text/html; charset=utf-8" if html else "application/json")
             self.send_header("Content-Length", str(len(data)))
         self.end_headers()
         if data:
