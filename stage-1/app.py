@@ -270,7 +270,7 @@ def handle(method, path, query, headers, raw):
     # returns tuple; raises Err
     c=DB
     # health
-    if path=="/health" and method=="GET": return 200,{"ok":True}
+    if path=="/health" and method=="GET": return 200,{"status":"ok"}
     if path.startswith("/_test/"):
         if method=="POST" and path=="/_test/reset":
             body=parse_json(raw)
