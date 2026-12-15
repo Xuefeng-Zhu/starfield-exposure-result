@@ -230,9 +230,10 @@ def exposures_at(c,d):
     adv_by={a["advisory_id"]:a for a in advs}
     scans=c.execute("SELECT * FROM scan_history WHERE day<=? ORDER BY day,deployment_id,seq",(d,)).fetchall()
     open_exp={}  # (dep,adv)->dict
+    active_advs=[]
     def apply_scan(dep_id,pkgs,day):
         holding={}
-        for a in advs:
+        for a in active_advs:
             k=(a["eco"],a["pkg"])
             if k in pkgs and any(in_range(pkgs[k],r,a["eco"]) for r in json.loads(a["ranges"])):
                 holding[a["advisory_id"]]=(a,pkgs[k])
@@ -255,7 +256,7 @@ def exposures_at(c,d):
     for s in scans: events.append((s["day"],1,s["deployment_id"],s))
     events.sort(key=lambda x:(x[0],x[1],x[2]))
     for day,kind,_,obj in events:
-        if kind==0: apply_adv(obj)
+        if kind==0: active_advs.append(obj); apply_adv(obj)
         else:
             pkgs={(e.get("ecosystem","plain"),e["package"]):e["version"] for e in json.loads(obj["packages"])}
             running_now[obj["deployment_id"]]=pkgs
