@@ -1103,8 +1103,8 @@ def handle(method, path, query, headers, raw):
                         found=search({**chosen,k2:o2})
                         if found is not None: return found
                     return None
+                if (dep_id,tk[0],tk[1]) in used: return None
                 for o in cand["closing"]:
-                    if tk in used: pass
                     found=search({tk:o})
                     if found is not None: return found
                 return None
@@ -1132,6 +1132,7 @@ def handle(method, path, query, headers, raw):
                         if u["deployment_id"]==cand["dep"] and (u["ecosystem"],u["package"])==(cand["eco"],cand["pkg"]):
                             if not any(in_range(u["version"],rng,cand["eco"]) for rng in json.loads(cand["adv_row"]["ranges"])): closed_now=True
                     if closed_now: continue
+                    if (cand["dep"],cand["eco"],cand["pkg"]) in used: continue
                     bundle=search_bundle(cand)
                     if bundle: break
                 if not bundle: break
