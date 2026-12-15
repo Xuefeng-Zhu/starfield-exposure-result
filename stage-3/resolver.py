@@ -50,6 +50,7 @@ class Inventory:
         self.domains = {p: bit | (rules.available[p] & -(bit << 1))
                         for p, bit in self.current.items()}
         self.cache = {}
+        self.impossible = set()
 
     def assign(self, domains, p, i):
         # Only edges incident to changed packages are constrained. An
@@ -87,6 +88,7 @@ class Inventory:
         if not self.assign(domains, root, target):
             return None
         chosen[root] = target
+        pricing = tuple(paid.get(p, 0) for p in self.current) if paid else ()
 
         def visit(remaining, left):
             if left < 0:
@@ -107,6 +109,14 @@ class Inventory:
             if forced is None:
                 return chosen.copy()
 
+            # An assigned release has already propagated all its incident
+            # edges. Different ancestor versions can leave exactly the same
+            # remaining domains and costs. Disprove each such suffix once.
+            state = (left, pricing, tuple(0 if q in chosen or q in fixed else values
+                                          for q, values in remaining.items()))
+            if state in self.impossible:
+                return None
+
             # Every solution has to move this package, since it cannot
             # keep its current version. Try every compatible newer value,
             # already-paid targets first. No hop or candidate limit.
@@ -126,6 +136,7 @@ class Inventory:
                         if result is not None:
                             return result
                         del chosen[p]
+            self.impossible.add(state)
             return None
 
         return visit(domains, budget - int(not paid.get(root, 0) & (1 << target)))
