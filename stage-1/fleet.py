@@ -69,22 +69,34 @@ class Fleet:
 
     def resolve(self, method, path, who):
         op, uid = route(method, path, who.partition("/")[0])
-        if uid is not None:
-            if op in ("exploited", "advisory"):
-                found(uid in self.advisories)
-            else:
-                found(self.visible(who, uid))
+        found(self.exists(op, uid, who))
         return op, uid
 
+    def exists(self, op, uid, who):
+        if uid is None:
+            return True
+        if op in ("exploited", "advisory"):
+            return uid in self.advisories
+        return self.visible(who, uid)
+
     def submit(self, who, key, path, body, recorded=None):
-        op, uid = self.resolve("POST", path, who)
-        mutation(op, body, key)
+        op, uid = route("POST", path, who.partition("/")[0])
+        exists = self.exists(op, uid, who)
+        try:
+            mutation(op, body, key)
+        except Failure:
+            # A missing path ID takes precedence over an invalid body or key.
+            found(exists)
+            raise
         index = who, key
         prior = self.replies.get(index)
         if prior:
+            found(exists)
             conflict(prior[0] != path or prior[1] != body, "idempotency_key_reuse")
             return prior[2], False
         try:
+            # Persist the refusal too. A feed can publish this ID before retry.
+            found(exists)
             conflict(body["day"] < self.day, "stale_time")
             response = self.apply(op, uid, body, recorded)
             if self.day != body["day"]:
