@@ -4,7 +4,7 @@ from operator import itemgetter
 
 from catalog import Package
 from contract import Failure, ID, require, route, mutation
-from planner import upgrades
+from planner import upgrades, validate_plan
 
 
 def conflict(if_true, code):
@@ -76,7 +76,7 @@ class Fleet:
                 found(self.visible(who, uid))
         return op, uid
 
-    def submit(self, who, key, path, body):
+    def submit(self, who, key, path, body, recorded=None):
         op, uid = self.resolve("POST", path, who)
         mutation(op, body, key)
         index = who, key
@@ -86,7 +86,7 @@ class Fleet:
             return prior[2], False
         try:
             conflict(body["day"] < self.day, "stale_time")
-            response = self.apply(op, uid, body)
+            response = self.apply(op, uid, body, recorded)
             if self.day != body["day"]:
                 self.totals.clear()
                 self.day = body["day"]
@@ -95,7 +95,7 @@ class Fleet:
         self.replies[index] = path, body, response
         return response, True
 
-    def apply(self, op, uid, b):
+    def apply(self, op, uid, b, recorded):
         day = b["day"]
         if op == "tokens":
             who = b["role"] if "role" in b else "team/" + b["team_id"]
@@ -129,7 +129,11 @@ class Fleet:
             return 200, {"advisory": self.advisories[uid]}
         if op == "plans":
             conflict(day in self.planned, "already_planned")
-            plan = dict(b, upgrades=upgrades(self, day, b["slots"]))
+            if recorded is None:
+                recorded = upgrades(self, day, b["slots"])
+            else:
+                validate_plan(self, day, b["slots"], recorded)
+            plan = dict(b, upgrades=recorded)
             self.planned.add(day)
             return 201, {"plan": plan}
         previous = self.deployments[uid]

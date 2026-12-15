@@ -1,7 +1,7 @@
 """Choose distinct upgrades by estimated avoidable risk before the next window."""
 from heapq import nlargest
 
-from contract import version
+from contract import fields, require, version
 
 
 def urgency(a, day):
@@ -55,23 +55,61 @@ def upgrades(fleet, day, slots):
                 continue
             if name not in options:
                 options[name] = targets(package, weights)
-            penalties = []
-            current = 0
-            for aid in held:
-                due = fleet.open[did][aid][1]
-                late_days = min(wait, max(0, day + wait - 1 - due))
-                current += weights[aid]
-                if late_days:
-                    extra = 4 * weights[aid] * late_days // wait
-                    penalties.append((aid, extra))
-                    current += extra
-            key = name, v, tuple(penalties)
+            deadlines = fleet.open[did]
+            key = name, v, wait, tuple(deadlines[a][1] for a in held)
             if key not in choices:
-                choices[key] = best_target(options[name], version(v), held, penalties)
-            target = choices[key]
-            if target is not None:
-                benefit = (current + target[0]) * deployment["criticality"]
+                choices[key] = evaluate(options[name], v, held, deadlines, weights, day, wait)
+            choice = choices[key]
+            if choice is not None:
+                benefit, target = choice
                 # Give scarce windows a modest premium over a month of risk.
-                ranking.append((benefit * (wait + 30), did, name, target[2]))
+                priority = benefit * deployment["criticality"] * (wait + 30)
+                ranking.append((priority, did, name, target))
     return [dict(deployment_id=did, package=name, version=v)
             for _, did, name, v in nlargest(slots, ranking)]
+
+
+def evaluate(options, v, held, deadlines, weights, day, wait):
+    penalties = []
+    current = 0
+    for aid in held:
+        due = deadlines[aid][1]
+        late_days = min(wait, max(0, day + wait - 1 - due))
+        current += weights[aid]
+        if late_days:
+            extra = 4 * weights[aid] * late_days // wait
+            penalties.append((aid, extra))
+            current += extra
+    target = best_target(options, version(v), held, penalties)
+    if target is not None:
+        return current + target[0], target[2]
+
+
+def validate_plan(fleet, day, slots, recorded):
+    """Verify feasibility against the inventory as it stood at plan time."""
+    require(type(recorded) is list and len(recorded) <= slots)
+    used = set()
+    for row in recorded:
+        fields(row, ("deployment_id", "package", "version"))
+        did, name, target = row["deployment_id"], row["package"], row["version"]
+        require(all(type(s) is str for s in (did, name, target)))
+        require(did in fleet.running and name in fleet.running[did])
+        require(day % 7 in fleet.deployments[did]["windows"] and (did, name) not in used)
+        require(target in fleet.catalog[name].releases)
+        require(version(target) > version(fleet.running[did][name]))
+        used.add((did, name))
+    if len(used) == slots:
+        return
+    checked = set()
+    for did, running in fleet.running.items():
+        if day % 7 not in fleet.deployments[did]["windows"]:
+            continue
+        for name, v in running.items():
+            if (did, name) in used or (name, v) in checked:
+                continue
+            coverage = fleet.catalog[name].coverage
+            held = coverage[v]
+            if held:
+                require(all(version(w) <= version(v) or held <= affected
+                            for w, affected in coverage.items()))
+            checked.add((name, v))

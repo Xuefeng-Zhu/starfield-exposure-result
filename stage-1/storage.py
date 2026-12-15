@@ -69,12 +69,17 @@ def replay(events):
     fleet = Fleet(initial)
     for entry in events:
         row = decode(entry)
-        require(type(row) is list and len(row) == 4)
-        who, key, path, body = row
+        require(type(row) is list and len(row) == 5)
+        who, key, path, body, plan = row
         require(type(who) is str and who in fleet.tokens and type(path) is str)
-        _, fresh = fleet.submit(who, key, path, body)
-        require(fresh)
+        response, fresh = fleet.submit(who, key, path, body, plan)
+        require(fresh and plan == selected(response))
     return fleet
+
+
+def selected(response):
+    # The chosen targets are durable facts. Never choose again on recovery.
+    return response[1].get("plan", {}).get("upgrades")
 
 
 class Access:
@@ -157,7 +162,7 @@ class Store:
             response, fresh = self.fleet.submit(who, key, path, body)
             if fresh:
                 try:
-                    event = encode([who, key, path, body])
+                    event = encode([who, key, path, body, selected(response)])
                     self.db.execute("INSERT INTO log(event) VALUES (?)", (event,))
                     self.history.append(event)
                 except Exception:
