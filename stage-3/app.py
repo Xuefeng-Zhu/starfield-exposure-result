@@ -221,7 +221,7 @@ def settings_at(c,dep_id,d):
         if ch["windows"] is not None: win=json.loads(ch["windows"])
     return crit,win
 def running_at(c,dep_id,d):
-    r=c.execute("SELECT * FROM scan_history WHERE deployment_id=? AND day<=? ORDER BY day,seq DESC LIMIT 1",(dep_id,d)).fetchone()
+    r=c.execute("SELECT * FROM scan_history WHERE deployment_id=? AND day<=? ORDER BY day DESC,seq DESC LIMIT 1",(dep_id,d)).fetchone()
     if not r: return {},None
     return {(e.get("ecosystem","plain"),e["package"]):e["version"] for e in json.loads(r["packages"])}, r["day"]
 def exposures_at(c,d):
