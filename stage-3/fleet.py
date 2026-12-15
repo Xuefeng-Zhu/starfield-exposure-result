@@ -155,8 +155,9 @@ class Fleet:
             name = key(b)
             package = self.catalog.setdefault(name, Package(name[0]))
             conflict(package.released(b["version"]) is not None, "already_released")
-            package.publish(b["version"])
-            return 201, {"release": dict(b, ecosystem=name[0])}
+            requires = b.get("requires", [])
+            package.publish(b["version"], requires)
+            return 201, {"release": dict(b, ecosystem=name[0], requires=requires)}
         if op == "advisories":
             aid, name = b["advisory_id"], key(b)
             conflict(aid in self.advisories, "already_exists")

@@ -136,14 +136,34 @@ def reset(data):
         settings(d)
 
 
+def check_range(eco, r):
+    fields(r, ("introduced", "fixed"))
+    a, z = r["introduced"], r["fixed"]
+    if a is not None:
+        check_version(eco, a)
+    if z is not None:
+        check_version(eco, z)
+    require(a is None or z is None or version(eco, a) < version(eco, z))
+
+
 def mutation(op, b, key):
     require(type(b) is dict and "day" in b)
     number(b["day"])
     string(key)
     require(len(key) <= 200)
     if op in ("releases", "yanks"):
-        fields(b, ("day", "version", "package"), ("ecosystem",))
-        check_package(b)
+        optional = ("ecosystem", "requires") if op == "releases" else ("ecosystem",)
+        fields(b, ("day", "version", "package"), optional)
+        eco = check_package(b)
+        dependencies = b.get("requires", [])
+        require(type(dependencies) is list and len(dependencies) <= 10)
+        seen = {b["package"]}
+        for dep in dependencies:
+            fields(dep, ("package", "range"))
+            string(dep["package"], NAME)
+            require(dep["package"] not in seen)
+            seen.add(dep["package"])
+            check_range(eco, dep["range"])
     elif op == "freezes":
         fields(b, ("day", "deployment_id", "from", "until"))
         string(b["deployment_id"], ID)
@@ -157,13 +177,7 @@ def mutation(op, b, key):
         number(b["likelihood"], 0, 1000)
         require(type(b["ranges"]) is list and 1 <= len(b["ranges"]) <= 10)
         for r in b["ranges"]:
-            fields(r, ("introduced", "fixed"))
-            a, z = r["introduced"], r["fixed"]
-            if a is not None:
-                check_version(eco, a)
-            if z is not None:
-                check_version(eco, z)
-            require(a is None or z is None or version(eco, a) < version(eco, z))
+            check_range(eco, r)
     elif op == "exploited":
         fields(b, ("day",))
     elif op == "tokens":

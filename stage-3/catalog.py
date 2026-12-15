@@ -27,6 +27,7 @@ class Package:
     def __init__(self, eco):
         self.eco = eco
         self.releases = {}
+        self.needs = {}
         self.yanked = set()
         self.ranges = {}
         self._coverage = None
@@ -34,7 +35,13 @@ class Package:
     def released(self, v):
         return self.releases.get(version(self.eco, v))
 
-    def publish(self, v):
+    def publish(self, v, requires):
+        deps = {}
+        for row in requires:
+            lo, hi = row["range"]["introduced"], row["range"]["fixed"]
+            deps[self.eco, row["package"]] = (lo and version(self.eco, lo),
+                                               hi and version(self.eco, hi))
+        self.needs[v] = deps
         self.releases[version(self.eco, v)] = v
         self._coverage = None
 
