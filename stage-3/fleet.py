@@ -36,6 +36,7 @@ class Fleet:
         self.deployments = {}
         self.advisories = {}
         self.catalog = {}
+        self.dependencies = False
         self.freezes = {}
         self.running = {}
         self.open = {}  # deployment -> advisory -> (opened, deadline)
@@ -155,6 +156,8 @@ class Fleet:
             conflict(package.released(b["version"]) is not None, "already_released")
             requires = b.get("requires", [])
             package.publish(b["version"], requires)
+            if requires:
+                self.dependencies = True
             return 201, {"release": dict(b, ecosystem=name[0], requires=requires)}
         if op == "advisories":
             aid, name = b["advisory_id"], key(b)

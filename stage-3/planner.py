@@ -5,6 +5,7 @@ from operator import itemgetter
 
 from contract import require, check_version
 from versions import ECOSYSTEMS, version
+from resolver import Constraints
 
 
 def urgency(a, day):
@@ -32,7 +33,7 @@ class Targets:
                 change[right] -= weights[aid]
         self.base = list(accumulate(change))
 
-    def evaluate(self, v, held, deadlines, day, wait):
+    def evaluate(self, v, held, deadlines, day, wait, ranked):
         # Count continuing exposures separately from their risk. A zero-risk
         # advisory still needs a slot if a newer version can close it.
         n = len(self.versions)
@@ -51,6 +52,7 @@ class Targets:
                 penalty[right] -= extra
 
         best = None
+        choices = []
         running = self.index[v]
         continuing = late = 0
         for i in range(n):
@@ -59,9 +61,11 @@ class Targets:
             if i > running and continuing < len(held) and self.versions[i] not in self.yanked:
                 benefit = current - self.base[i] - late
                 # Newest wins ties. New exposures have no overdue premium.
-                if best is None or benefit >= best[0]:
+                if ranked:
+                    choices.append((benefit, i))
+                elif best is None or benefit >= best[0]:
                     best = benefit, self.versions[i]
-        return best
+        return sorted(choices, reverse=True) if ranked else best
 
 
 def upgrades(fleet, day, slots):
@@ -70,6 +74,7 @@ def upgrades(fleet, day, slots):
     weights = {a: urgency(row, day) for a, row in fleet.advisories.items()}
     options, choices = {}, {}
     groups = {}
+    candidates = []
     for did, deployment in fleet.deployments.items():
         windows = deployment["windows"]
         if not fleet.windowed(did, day):
@@ -85,9 +90,12 @@ def upgrades(fleet, day, slots):
             deadlines = fleet.open[did]
             key = name, v, wait, tuple(deadlines[a][1] for a in held)
             if key not in choices:
-                choices[key] = options[name].evaluate(v, held, deadlines, day, wait)
+                choices[key] = options[name].evaluate(v, held, deadlines, day, wait, fleet.dependencies)
             choice = choices[key]
-            if choice is not None:
+            if fleet.dependencies:
+                if choice:
+                    candidates.append((did, name, choice, deployment["criticality"] * (wait + 30)))
+            elif choice is not None:
                 benefit, target = choice
                 # Give scarce windows a modest premium over a month of risk.
                 priority = benefit * deployment["criticality"] * (wait + 30)
@@ -97,6 +105,9 @@ def upgrades(fleet, day, slots):
                 group = groups[slot]
                 group[0] += priority
                 group[1].append(did)
+
+    if candidates:
+        return joint(fleet, candidates, slots)
 
     # Each deployment/package contributes its best closure exactly once.
     # Taking a group consumes one slot, regardless of the number of members.
@@ -122,6 +133,7 @@ def restore_plan(fleet, day, slots, groups):
     eligible = {did for did in fleet.running if fleet.windowed(did, day)}
     used = set()
     charged = set()
+    moved = {}
     rows = []
     for group in groups:
         require(type(group) is list and len(group) == 4)
@@ -137,10 +149,14 @@ def restore_plan(fleet, day, slots, groups):
             current = fleet.running[did].get(name)
             require(current is not None and order > version(eco, current))
             used.add((did, name))
+            if fleet.dependencies:
+                moved.setdefault(did, {})[name] = target
             charged.add(slot_id(did, name, target))
             rows.append(dict(deployment_id=did, ecosystem=eco, package=package, version=target))
     require(len(charged) <= slots)
-    if len(charged) < slots:
+    if fleet.dependencies:
+        validate_joint(fleet, moved, eligible, slots - len(charged))
+    elif len(charged) < slots:
         check_remaining(fleet, eligible, used)
     return rows
 
@@ -160,3 +176,127 @@ def check_remaining(fleet, eligible, used):
                 require(all(w in package.yanked or version(name[0], w) <= current
                             or held <= affected for w, affected in package.coverage.items()))
             checked.add((name, v))
+
+
+class Selection:
+    """Slot accounting and constraint state for one simultaneous plan."""
+    def __init__(self, fleet, slots):
+        self.rules = Constraints(fleet.catalog)
+        self.running = fleet.running
+        self.remaining = slots
+        self.paid = {}
+        self.fixed = {}
+        self.inventories = {}
+        self.instances = {}
+        self.rows = []
+
+    def inventory(self, did):
+        if did not in self.inventories:
+            running = self.running[did]
+            signature = frozenset(running.items())
+            if signature not in self.instances:
+                self.instances[signature] = self.rules.inventory(running)
+            self.inventories[did] = self.instances[signature]
+        return self.inventories[did]
+
+    def proposal(self, did, name, ranked):
+        fixed = self.fixed.get(did, {})
+        if name in fixed:
+            return None
+        inventory = self.inventory(did)
+        for gain, i in ranked:
+            if self.remaining == 0 and not self.paid.get(name, 0) & (1 << i):
+                continue
+            bundle = inventory.extend(fixed, name, i, self.remaining, self.paid)
+            if bundle:
+                return gain, bundle
+
+    def include(self, did, bundle):
+        current = self.fixed.setdefault(did, {})
+        if any(p in current and current[p] != i for p, i in bundle.items()):
+            return False
+        extra = {p: i for p, i in bundle.items() if p not in current}
+        cost = sum(not self.paid.get(p, 0) & (1 << i) for p, i in extra.items())
+        if not extra or cost > self.remaining:
+            return False
+        if current:
+            # Each bundle is legal by itself. Check that they also agree
+            # on every final value touched by both sets of requirements.
+            inv = self.inventory(did)
+            domains = inv.domains.copy()
+            if not all(inv.assign(domains, p, i) for p, i in (current | extra).items()):
+                return False
+        self.remaining -= cost
+        current.update(extra)
+        for p, i in extra.items():
+            if p[0] != "plain":
+                self.paid[p] = self.paid.get(p, 0) | (1 << i)
+            self.rows.append(dict(deployment_id=did, ecosystem=p[0], package=p[1],
+                                  version=self.rules.names[p][i]))
+        return True
+
+
+def joint(fleet, candidates, slots):
+    plan = Selection(fleet, slots)
+    groups = {}
+    for did, name, ranked, priority in candidates:
+        proposal = plan.proposal(did, name, ranked)
+        if proposal:
+            benefit, bundle = proposal
+            identity = (did if name[0] == "plain" else "", tuple(sorted(bundle.items())))
+            value, members = groups.get(identity, (0, set()))
+            members.add(did)
+            groups[identity] = value + benefit * priority // len(bundle), members
+
+    for (_, items), (_, members) in sorted(groups.items(), key=lambda g: g[1][0], reverse=True):
+        bundle = dict(items)
+        for did in sorted(members):
+            plan.include(did, bundle)
+
+    # Overlaps may invalidate a proposal or make a different target affordable.
+    # Repeat against the exact remaining budget, including zero-cost additions.
+    progress = True
+    while progress:
+        progress = False
+        for did, name, ranked, _ in candidates:
+            proposal = plan.proposal(did, name, ranked)
+            if proposal and plan.include(did, proposal[1]):
+                progress = True
+    return sorted(plan.rows, key=itemgetter("ecosystem", "package", "version"))
+
+
+def validate_joint(fleet, moved, eligible, remaining):
+    """Recheck saved upgrades without recalculating which policy scored highest."""
+    for did, changes in moved.items():
+        running = fleet.running[did]
+        final = running | changes
+        for name, v in final.items():
+            for dep, (lo, hi) in fleet.catalog[name].needs[v].items():
+                if name in changes or dep in changes:
+                    require(dep in final)
+                    order = version(dep[0], final[dep])
+                    require((lo is None or lo <= order) and (hi is None or order < hi))
+    if not remaining:
+        return
+
+    selection = None
+    for did in eligible:
+        for p, current in fleet.running[did].items():
+            if p in moved.get(did, {}):
+                continue
+            package = fleet.catalog[p]
+            held = package.coverage[current]
+            if not held:
+                continue
+            if selection is None:
+                selection = Selection(fleet, remaining)
+                for d, changes in moved.items():
+                    fixed = {q: selection.rules.index[q][v] for q, v in changes.items()}
+                    selection.fixed[d] = fixed
+                    for q, i in fixed.items():
+                        if q[0] != "plain":
+                            selection.paid[q] = selection.paid.get(q, 0) | (1 << i)
+            start = selection.rules.index[p][current]
+            targets = ((0, i) for i, v in enumerate(selection.rules.names[p])
+                       if i > start and v not in package.yanked and not held <= package.coverage[v])
+            require(selection.proposal(did, p, targets) is None)
