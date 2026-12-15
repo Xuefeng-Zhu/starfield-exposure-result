@@ -1,0 +1,238 @@
+"""Current view of the accepted event history. Records returned to callers are immutable."""
+from collections import defaultdict
+from operator import itemgetter
+
+from catalog import Package
+from contract import Failure, ID, require, route, mutation
+from planner import upgrades, validate_plan
+
+
+def conflict(if_true, code):
+    if if_true:
+        raise Failure(409, code)
+
+
+def found(ok):
+    if not ok:
+        raise Failure(404, "not_found")
+
+
+def allowance(severity):
+    if severity >= 90:
+        return 7
+    if severity >= 70:
+        return 30
+    return 90 if severity >= 40 else 180
+
+
+class Fleet:
+    def __init__(self, initial=None):
+        self.day = 0
+        self.tokens = {}
+        self.callers = {}
+        self.used = set()
+        self.deployments = {}
+        self.advisories = {}
+        self.catalog = defaultdict(Package)
+        self.running = {}
+        self.open = {}  # deployment -> advisory -> (opened, deadline)
+        self.planned = set()
+        self.replies = {}
+        self.totals = {}
+        if initial is not None:
+            for role in ("feed", "scanner", "ops"):
+                self.rotate(role, initial[role + "_token"])
+            for team in initial["teams"]:
+                self.rotate("team/" + team["team_id"], team["token"])
+            for d in sorted(initial["deployments"], key=itemgetter("deployment_id")):
+                did = d["deployment_id"]
+                self.deployments[did] = dict(d, packages=[], last_scan_day=None)
+                self.running[did] = {}
+                self.open[did] = {}
+
+    def rotate(self, who, token):
+        if who in self.tokens:
+            del self.callers[self.tokens[who]]
+        self.tokens[who] = token
+        self.callers[token] = who
+        self.used.add(token)
+
+    def authenticate(self, header):
+        scheme, _, token = (header or "").partition(" ")
+        if scheme.lower() != "bearer" or token not in self.callers:
+            raise Failure(401, "unauthenticated")
+        return self.callers[token]
+
+    def visible(self, who, did):
+        return did in self.deployments and (
+            not who.startswith("team/") or who[5:] == self.deployments[did]["team_id"])
+
+    def resolve(self, method, path, who):
+        op, uid = route(method, path, who.partition("/")[0])
+        found(self.exists(op, uid, who))
+        return op, uid
+
+    def exists(self, op, uid, who):
+        if uid is None:
+            return True
+        if op in ("exploited", "advisory"):
+            return uid in self.advisories
+        return self.visible(who, uid)
+
+    def submit(self, who, key, path, body, recorded=None):
+        op, uid = route("POST", path, who.partition("/")[0])
+        exists = self.exists(op, uid, who)
+        try:
+            mutation(op, body, key)
+        except Failure:
+            # A missing path ID takes precedence over an invalid body or key.
+            found(exists)
+            raise
+        index = who, key
+        prior = self.replies.get(index)
+        if prior:
+            found(exists)
+            conflict(prior[0] != path or prior[1] != body, "idempotency_key_reuse")
+            return prior[2], False
+        try:
+            # Persist the refusal too. A feed can publish this ID before retry.
+            found(exists)
+            conflict(body["day"] < self.day, "stale_time")
+            response = self.apply(op, uid, body, recorded)
+            if self.day != body["day"]:
+                self.totals.clear()
+                self.day = body["day"]
+        except Failure as exc:
+            response = exc.response()
+        self.replies[index] = path, body, response
+        return response, True
+
+    def apply(self, op, uid, b, recorded):
+        day = b["day"]
+        if op == "tokens":
+            who = b["role"] if "role" in b else "team/" + b["team_id"]
+            found(who in self.tokens)
+            conflict(b["token"] in self.used, "token_taken")
+            self.rotate(who, b["token"])
+            return 200, {"token": {k: v for k, v in b.items() if k != "token"}}
+        if op == "releases":
+            package = self.catalog[b["package"]]
+            conflict(b["version"] in package.releases, "already_released")
+            package.publish(b["version"])
+            return 201, {"release": b}
+        if op == "advisories":
+            aid, name = b["advisory_id"], b["package"]
+            conflict(aid in self.advisories, "already_exists")
+            a = dict(b, published_day=day, exploited_day=None)
+            del a["day"]
+            self.advisories[aid] = a
+            package = self.catalog[name]
+            package.advise(aid, b["ranges"])
+            for did, versions in self.running.items():
+                if name in versions and aid in package.coverage[versions[name]]:
+                    self.open[did][aid] = (day, day + allowance(a["severity"]))
+                    self.totals.pop(did, None)
+            return 201, {"advisory": a}
+        if op == "exploited":
+            a = self.advisories[uid]
+            conflict(a["exploited_day"] is not None, "already_exploited")
+            self.advisories[uid] = dict(a, exploited_day=day)
+            self.totals.clear()
+            return 200, {"advisory": self.advisories[uid]}
+        if op == "plans":
+            conflict(day in self.planned, "already_planned")
+            if recorded is None:
+                recorded = upgrades(self, day, b["slots"])
+            else:
+                validate_plan(self, day, b["slots"], recorded)
+            plan = dict(b, upgrades=recorded)
+            self.planned.add(day)
+            return 201, {"plan": plan}
+        previous = self.deployments[uid]
+        if op == "scans":
+            versions = {p["package"]: p["version"] for p in b["packages"]}
+            for name, v in versions.items():
+                conflict(name not in self.catalog or v not in self.catalog[name].releases,
+                         "unknown_release")
+            self.scan(uid, versions, day)
+            record = dict(previous, last_scan_day=day,
+                          packages=sorted(b["packages"], key=itemgetter("package")))
+        else:
+            record = dict(previous, **{k: v for k, v in b.items() if k != "day"})
+        self.deployments[uid] = record
+        self.totals.pop(uid, None)
+        return 200, {"deployment": record}
+
+    def scan(self, did, versions, day):
+        previous = self.running[did]
+        held = self.open[did]
+        for name in previous.keys() | versions.keys():
+            if previous.get(name) == versions.get(name):
+                continue
+            coverage = self.catalog[name].coverage
+            old = coverage.get(previous.get(name), frozenset())
+            new = coverage.get(versions.get(name), frozenset())
+            for aid in old - new:
+                del held[aid]
+            for aid in new - old:
+                held[aid] = day, day + allowance(self.advisories[aid]["severity"])
+        self.running[did] = versions
+
+    def read(self, op, uid, who, query):
+        if op == "deployment":
+            return {"deployment": self.deployments[uid]}
+        if op == "advisory":
+            return {"advisory": self.advisories[uid]}
+        if op == "summary":
+            return self.summary()
+        return self.page(who, query)
+
+    def page(self, who, query):
+        require(all(len(v) == 1 for v in query.values()))
+        only = query.get("deployment_id", [None])[0]
+        if only is not None:
+            found(self.visible(who, only))
+        limit = query.get("limit", ["100"])[0]
+        require(limit.isascii() and limit.isdecimal() and 1 <= int(limit) <= 500)
+        limit = int(limit)
+        after = ("", "")
+        if "after" in query:
+            after = tuple(query["after"][0].split("/"))
+            require(len(after) == 2 and all(ID.fullmatch(x) for x in after))
+        rows = []
+        for did in ([only] if only else self.deployments):
+            if did < after[0] or not self.visible(who, did):
+                continue
+            for aid in sorted(self.open[did]):
+                if (did, aid) <= after:
+                    continue
+                if len(rows) == limit:
+                    return {"exposures": rows, "has_more": True}
+                opened, due = self.open[did][aid]
+                a = self.advisories[aid]
+                name = a["package"]
+                rows.append(dict(deployment_id=did, advisory_id=aid, package=name,
+                                 version=self.running[did][name], opened_day=opened,
+                                 fix_by=due, exploited=a["exploited_day"] is not None,
+                                 overdue=self.day > due))
+        return {"exposures": rows, "has_more": False}
+
+    def summary(self):
+        count = overdue = exploited = risk = 0
+        for did, held in self.open.items():
+            count += len(held)
+            if did not in self.totals:
+                late = flags = points = 0
+                for aid, (_, due) in held.items():
+                    a = self.advisories[aid]
+                    flagged = a["exploited_day"] is not None
+                    late += self.day > due
+                    flags += flagged
+                    points += a["severity"] * (10 if flagged else 1) * (5 if self.day > due else 1)
+                self.totals[did] = late, flags, points * self.deployments[did]["criticality"]
+            lates, flagged, score = self.totals[did]
+            overdue += lates
+            exploited += flagged
+            risk += score
+        return dict(day=self.day, open_exposures=count, overdue=overdue,
+                    exploited_open=exploited, risk=risk)
