@@ -1,8 +1,9 @@
 """Current view of the accepted event history. Records returned to callers are immutable."""
-from collections import defaultdict
+from bisect import bisect_right
 from operator import itemgetter
 
 from catalog import Package
+from versions import ECOSYSTEMS, key
 from contract import Failure, ID, require, route, mutation
 from planner import upgrades, validate_plan
 
@@ -33,7 +34,9 @@ class Fleet:
         self.used = set()
         self.deployments = {}
         self.advisories = {}
-        self.catalog = defaultdict(Package)
+        self.catalog = {}
+        self.freezes = {}
+        self.spellings = {}
         self.running = {}
         self.open = {}  # deployment -> advisory -> (opened, deadline)
         self.planned = set()
@@ -48,6 +51,8 @@ class Fleet:
                 did = d["deployment_id"]
                 self.deployments[did] = dict(d, packages=[], last_scan_day=None)
                 self.running[did] = {}
+                self.spellings[did] = {}
+                self.freezes[did] = []
                 self.open[did] = {}
 
     def rotate(self, who, token):
@@ -66,6 +71,23 @@ class Fleet:
     def visible(self, who, did):
         return did in self.deployments and (
             not who.startswith("team/") or who[5:] == self.deployments[did]["team_id"])
+
+    def windowed(self, did, day):
+        if day % 7 not in self.deployments[did]["windows"]:
+            return False
+        ranges = self.freezes[did]
+        i = bisect_right(ranges, day, key=itemgetter(0))
+        return i == 0 or ranges[i - 1][1] < day
+
+    def freeze(self, did, start, end):
+        # Store inclusive disjoint intervals. The journal retains individual requests.
+        ranges = self.freezes[did]
+        lo = bisect_right(ranges, start - 2, key=itemgetter(1))
+        hi = bisect_right(ranges, end + 1, key=itemgetter(0))
+        if lo < hi:
+            start = min(start, ranges[lo][0])
+            end = max(end, ranges[hi - 1][1])
+        ranges[lo:hi] = [(start, end)]
 
     def resolve(self, method, path, who):
         op, uid = route(method, path, who.partition("/")[0])
@@ -98,7 +120,7 @@ class Fleet:
             # Persist the refusal too. A feed can publish this ID before retry.
             found(exists)
             conflict(body["day"] < self.day, "stale_time")
-            response = self.apply(op, uid, body, recorded)
+            response = self.apply(op, uid, body, recorded, who)
             if self.day != body["day"]:
                 self.totals.clear()
                 self.day = body["day"]
@@ -107,7 +129,7 @@ class Fleet:
         self.replies[index] = path, body, response
         return response, True
 
-    def apply(self, op, uid, b, recorded):
+    def apply(self, op, uid, b, recorded, who):
         day = b["day"]
         if op == "tokens":
             who = b["role"] if "role" in b else "team/" + b["team_id"]
@@ -115,18 +137,32 @@ class Fleet:
             conflict(b["token"] in self.used, "token_taken")
             self.rotate(who, b["token"])
             return 200, {"token": {k: v for k, v in b.items() if k != "token"}}
+        if op == "freezes":
+            did = b["deployment_id"]
+            found(self.visible(who, did))
+            self.freeze(did, b["from"], b["until"])
+            return 201, {"freeze": b}
+        if op == "yanks":
+            name = key(b)
+            package = self.catalog.get(name)
+            v = package.released(b["version"]) if package else None
+            conflict(v is None, "unknown_release")
+            conflict(v in package.yanked, "already_yanked")
+            package.yanked.add(v)
+            return 200, {"yank": dict(b, ecosystem=name[0], version=v)}
         if op == "releases":
-            package = self.catalog[b["package"]]
-            conflict(b["version"] in package.releases, "already_released")
+            name = key(b)
+            package = self.catalog.setdefault(name, Package(name[0]))
+            conflict(package.released(b["version"]) is not None, "already_released")
             package.publish(b["version"])
-            return 201, {"release": b}
+            return 201, {"release": dict(b, ecosystem=name[0])}
         if op == "advisories":
-            aid, name = b["advisory_id"], b["package"]
+            aid, name = b["advisory_id"], key(b)
             conflict(aid in self.advisories, "already_exists")
-            a = dict(b, published_day=day, exploited_day=None)
+            a = dict(b, ecosystem=name[0], published_day=day, exploited_day=None)
             del a["day"]
             self.advisories[aid] = a
-            package = self.catalog[name]
+            package = self.catalog.setdefault(name, Package(name[0]))
             package.advise(aid, b["ranges"])
             for did, versions in self.running.items():
                 if name in versions and aid in package.coverage[versions[name]]:
@@ -150,13 +186,17 @@ class Fleet:
             return 201, {"plan": plan}
         previous = self.deployments[uid]
         if op == "scans":
-            versions = {p["package"]: p["version"] for p in b["packages"]}
-            for name, v in versions.items():
-                conflict(name not in self.catalog or v not in self.catalog[name].releases,
-                         "unknown_release")
+            spellings = {key(p): p["version"] for p in b["packages"]}
+            versions = {}
+            for name, v in spellings.items():
+                package = self.catalog.get(name)
+                versions[name] = package.released(v) if package else None
+                conflict(versions[name] is None, "unknown_release")
             self.scan(uid, versions, day)
-            record = dict(previous, last_scan_day=day,
-                          packages=sorted(b["packages"], key=itemgetter("package")))
+            self.spellings[uid] = spellings
+            packages = [dict(ecosystem=eco, package=p, version=v)
+                        for (eco, p), v in sorted(spellings.items())]
+            record = dict(previous, last_scan_day=day, packages=packages)
         else:
             record = dict(previous, **{k: v for k, v in b.items() if k != "day"})
         self.deployments[uid] = record
@@ -189,6 +229,8 @@ class Fleet:
 
     def page(self, who, query):
         require(all(len(v) == 1 for v in query.values()))
+        eco = query.get("ecosystem", [None])[0]
+        require(eco is None or eco in ECOSYSTEMS)
         only = query.get("deployment_id", [None])[0]
         if only is not None:
             found(self.visible(who, only))
@@ -206,13 +248,16 @@ class Fleet:
             for aid in sorted(self.open[did]):
                 if (did, aid) <= after:
                     continue
+                a = self.advisories[aid]
+                if eco is not None and a["ecosystem"] != eco:
+                    continue
                 if len(rows) == limit:
                     return {"exposures": rows, "has_more": True}
                 opened, due = self.open[did][aid]
-                a = self.advisories[aid]
-                name = a["package"]
-                rows.append(dict(deployment_id=did, advisory_id=aid, package=name,
-                                 version=self.running[did][name], opened_day=opened,
+                name = key(a)
+                rows.append(dict(deployment_id=did, advisory_id=aid,
+                                 ecosystem=name[0], package=name[1],
+                                 version=self.spellings[did][name], opened_day=opened,
                                  fix_by=due, exploited=a["exploited_day"] is not None,
                                  overdue=self.day > due))
         return {"exposures": rows, "has_more": False}
