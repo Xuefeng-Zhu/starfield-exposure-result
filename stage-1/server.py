@@ -43,7 +43,7 @@ class Handler(BaseHTTPRequestHandler):
         auth = self.single("Authorization")
         if self.command == "GET":
             if path == "/health":
-                return 200, {"ready": True}
+                return 200, {"status": "ok"}
             if path == "/_test/export":
                 with store.access.read():
                     blocks = store.history.snapshot()
