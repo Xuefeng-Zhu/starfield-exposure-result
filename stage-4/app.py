@@ -1063,7 +1063,7 @@ def handle(method, path, query, headers, raw):
                 eco=r["ecosystem"]; k=(eco,r["package"])
                 closing_orders=sorted({vorder(eco,v) for v in targets_of(k) if vorder(eco,v)>vorder(eco,r["version"]) and not any(in_range(v,rng,eco) for rng in json.loads(adv["ranges"]))})
                 if not closing_orders: continue
-                relmap={vorder(eco,rel["version"]):rel["version"] for rel in c.execute("SELECT * FROM releases WHERE eco=? AND pkg=?",(eco,r["pkg"])).fetchall()}
+                relmap={vorder(eco,rel["version"]):rel["version"] for rel in c.execute("SELECT * FROM releases WHERE eco=? AND pkg=?",(eco,r["package"])).fetchall()}
                 crit=dep["criticality"]
                 w=crit*r["_severity"]*(10 if r["exploited"] else 1)*(5 if d>r["fix_by"] else 1)
                 # cand row shim for weight()/search: use dict-like with eco/pkg/version
