@@ -184,7 +184,7 @@ def h_reset(c, body):
     init={}
     for d in deps:
         init[d["deployment_id"]]=d["criticality"]
-        c.execute("INSERT INTO deployments(deployment_id,team_id,criticality,windows,last_scan_day,packages) VALUES(?,?,?,?,NULL,'[]')",(d["deployment_id"],d["team_id"],d["criticality"],json.dumps(sorted(d["windows"]))))
+        c.execute("INSERT INTO deployments(deployment_id,team_id,criticality,windows,last_scan_day,packages) VALUES(?,?,?,?,NULL,'[]')",(d["deployment_id"],d["team_id"],d["criticality"],json.dumps(list(d["windows"]))))
     c.execute("UPDATE meta SET v=? WHERE k='init_crit'",(json.dumps(init),))
     return 204,None
 
@@ -452,9 +452,9 @@ def handle(method, path, query, headers, raw):
             newcrit=body.get("criticality",dep["criticality"]) if False else None
             row=c.execute("SELECT * FROM deployments WHERE deployment_id=?",(parts[1],)).fetchone()
             nc=body["criticality"] if "criticality" in body else row["criticality"]
-            nw=sorted(body["windows"]) if "windows" in body else json.loads(row["windows"])
+            nw=list(body["windows"]) if "windows" in body else json.loads(row["windows"])
             c.execute("UPDATE deployments SET criticality=?,windows=? WHERE deployment_id=?",(nc,json.dumps(nw),parts[1]))
-            c.execute("INSERT INTO changes(deployment_id,day,criticality,windows) VALUES(?,?,?,?)",(parts[1],body["day"],body.get("criticality"),json.dumps(sorted(body["windows"])) if "windows" in body else None))
+            c.execute("INSERT INTO changes(deployment_id,day,criticality,windows) VALUES(?,?,?,?)",(parts[1],body["day"],body.get("criticality"),json.dumps(list(body["windows"])) if "windows" in body else None))
             set_maxday(c,body["day"])
             row2=c.execute("SELECT * FROM deployments WHERE deployment_id=?",(parts[1],)).fetchone()
             return 200,{"deployment":dep_obj(c,row2)}
