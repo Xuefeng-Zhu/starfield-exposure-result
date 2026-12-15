@@ -1,5 +1,6 @@
 """Choose distinct upgrades by estimated avoidable risk before the next window."""
 from heapq import nlargest
+from itertools import accumulate
 
 from contract import fields, require, version
 
@@ -14,27 +15,50 @@ def urgency(a, day):
     return severity * (1000 + 3 * a["likelihood"] * 10 // (10 + age))
 
 
-def targets(package, weights):
-    # With equivalent exposure sets prefer the newest release. This also
-    # leaves the most deployments able to reach that set by upgrading.
-    latest = {}
-    for v, affected in package.coverage.items():
-        latest[affected] = v
-    return [(version(v), v, affected, sum(weights[a] for a in affected))
-            for affected, v in latest.items()]
+class Targets:
+    """Score all releases with a sweep of the advisory boundaries."""
+    def __init__(self, package, weights):
+        self.versions = list(package.coverage)
+        self.index = {v: i for i, v in enumerate(self.versions)}
+        self.spans = package.spans
+        self.weights = weights
+        change = [0] * (len(self.versions) + 1)
+        for aid, spans in self.spans.items():
+            for left, right in spans:
+                change[left] += weights[aid]
+                change[right] -= weights[aid]
+        self.base = list(accumulate(change))
 
+    def evaluate(self, v, held, deadlines, day, wait):
+        # Count continuing exposures separately from their risk. A zero-risk
+        # advisory still needs a slot if a newer version can close it.
+        n = len(self.versions)
+        count = [0] * (n + 1)
+        penalty = [0] * (n + 1)
+        current = 0
+        for aid in held:
+            due = deadlines[aid][1]
+            late_days = min(wait, max(0, day + wait - 1 - due))
+            extra = 4 * self.weights[aid] * late_days // wait
+            current += self.weights[aid] + extra
+            for left, right in self.spans[aid]:
+                count[left] += 1
+                count[right] -= 1
+                penalty[left] += extra
+                penalty[right] -= extra
 
-def best_target(options, current, held, penalties):
-    best = None
-    for number, v, affected, risk in options:
-        if number <= current or held <= affected:
-            continue
-        # A continuing exposure keeps its deadline. A new one starts today.
-        residual = risk + sum(extra for aid, extra in penalties if aid in affected)
-        choice = -residual, number, v
-        if best is None or choice > best:
-            best = choice
-    return best
+        best = None
+        running = self.index[v]
+        continuing = late = 0
+        for i in range(n):
+            continuing += count[i]
+            late += penalty[i]
+            if i > running and continuing < len(held):
+                benefit = current - self.base[i] - late
+                # Newest wins ties. New exposures have no overdue premium.
+                if best is None or benefit >= best[0]:
+                    best = benefit, self.versions[i]
+        return best
 
 
 def upgrades(fleet, day, slots):
@@ -54,11 +78,11 @@ def upgrades(fleet, day, slots):
             if not held:
                 continue
             if name not in options:
-                options[name] = targets(package, weights)
+                options[name] = Targets(package, weights)
             deadlines = fleet.open[did]
             key = name, v, wait, tuple(deadlines[a][1] for a in held)
             if key not in choices:
-                choices[key] = evaluate(options[name], v, held, deadlines, weights, day, wait)
+                choices[key] = options[name].evaluate(v, held, deadlines, day, wait)
             choice = choices[key]
             if choice is not None:
                 benefit, target = choice
@@ -67,22 +91,6 @@ def upgrades(fleet, day, slots):
                 ranking.append((priority, did, name, target))
     return [dict(deployment_id=did, package=name, version=v)
             for _, did, name, v in nlargest(slots, ranking)]
-
-
-def evaluate(options, v, held, deadlines, weights, day, wait):
-    penalties = []
-    current = 0
-    for aid in held:
-        due = deadlines[aid][1]
-        late_days = min(wait, max(0, day + wait - 1 - due))
-        current += weights[aid]
-        if late_days:
-            extra = 4 * weights[aid] * late_days // wait
-            penalties.append((aid, extra))
-            current += extra
-    target = best_target(options, version(v), held, penalties)
-    if target is not None:
-        return current + target[0], target[2]
 
 
 def validate_plan(fleet, day, slots, recorded):
