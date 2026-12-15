@@ -8,9 +8,55 @@ VER_RE = re.compile(r'^(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0
 PKG_RE = re.compile(r'^[a-z0-9][a-z0-9-]{0,63}$')
 ID_RE = re.compile(r'^[A-Za-z0-9_.:-]{1,64}$')
 
-def vtuple(v):
-    return tuple(int(x) for x in v.split('.'))
-def valid_version(v): return isinstance(v,str) and bool(VER_RE.match(v))
+ECOS=("plain","wren","heron","crane")
+_N=r"(?:0|[1-9][0-9]{0,8})"
+_WREN_RE=re.compile(rf"({_N})\.({_N})\.({_N})(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?")
+_HERON_RE=re.compile(rf"(?:({_N})!)?({_N}(?:\.{_N}){{0,4}})(?:(a|b|rc)({_N})|\.(post|dev)({_N}))?")
+_CRANE_RE=re.compile(rf"(?:({_N}):)?([0-9][0-9A-Za-z.+~]*)(?:-([0-9A-Za-z.+~]+))?")
+_HRANK={"dev":0,"a":1,"b":2,"rc":3,None:4,"post":5}
+def _cw(ch): return {"~":-1,".":300,"+":301}.get(ch,ord(ch))
+def _cpart(text):
+    runs=[((*map(_cw,letters),0),int(digits or 0)) for letters,digits in re.findall(r"([^0-9]*)([0-9]*)",text) if letters or digits]
+    return (*runs,((0,),0))
+def vorder(eco,v):
+    if eco=="plain":
+        if not VER_RE.match(v): raise ValueError(v)
+        return tuple(int(x) for x in v.split('.'))
+    if eco=="wren":
+        m=_WREN_RE.fullmatch(v)
+        if not m: raise ValueError(v)
+        core=tuple(int(n) for n in m.groups()[:3])
+        if m[4] is None: return (core,1,())
+        ids=[]
+        for i in m[4].split("."):
+            if i.isdigit():
+                if not re.fullmatch(_N,i): raise ValueError(v)
+                ids.append((1,int(i)))
+            else: ids.append((0,i))
+        return (core,0,tuple(ids))
+    if eco=="heron":
+        m=_HERON_RE.fullmatch(v)
+        if not m: raise ValueError(v)
+        epoch,release,pre,pre_n,other,other_n=m.groups()
+        nums=[int(n) for n in release.split(".")]
+        while nums and nums[-1]==0: nums.pop()
+        kind,n=(pre,pre_n) if pre else (other,other_n)
+        return (int(epoch or 0),tuple(nums),_HRANK[kind],int(n or 0))
+    if eco=="crane":
+        m=_CRANE_RE.fullmatch(v)
+        if not m or re.search(r"[0-9]{10}",v): raise ValueError(v)
+        epoch,up,rev=m.groups()
+        return (int(epoch or 0),_cpart(up),_cpart(rev or "0"))
+    raise ValueError(eco)
+def valid_version(v,eco="plain"):
+    if not isinstance(v,str) or len(v)>64 or not v.isascii() or eco not in ECOS: return False
+    try: vorder(eco,v); return True
+    except Exception: return False
+def vtuple(v,eco="plain"): return vorder(eco,v)
+def eco_of(body):
+    e=body.get("ecosystem","plain")
+    if e not in ECOS: E422("ecosystem")
+    return e
 def valid_pkg(v): return isinstance(v,str) and bool(PKG_RE.match(v))
 def valid_id(v): return isinstance(v,str) and bool(ID_RE.match(v))
 def is_int(v): return isinstance(v,int) and not isinstance(v,bool)
@@ -22,6 +68,63 @@ def E404(m="not_found"): raise Err(404,"not_found",m)
 def E409(c,m=""): raise Err(409,c,m or c)
 def E401(): raise Err(401,"unauthenticated","unauthenticated")
 def E403(): raise Err(403,"forbidden","forbidden")
+
+
+DASHBOARD_HTML = """<!DOCTYPE html><html><head><meta charset='utf-8'><title>Exposure Dashboard</title></head><body>
+<h1>Exposure Dashboard</h1>
+<label>Ops token <input data-testid='dashboard-token' id='tok' type='password'></label>
+<button data-testid='dashboard-open' id='openBtn'>Open</button>
+<button data-testid='dashboard-refresh' id='refreshBtn'>Refresh</button>
+<div data-testid='dashboard-error' id='err' style='display:none;color:red'></div>
+<div id='fleet' style='display:none'>
+<div>Day: <span data-testid='summary-day'></span></div>
+<div>Open exposures: <span data-testid='summary-open-exposures'></span></div>
+<div>Overdue: <span data-testid='summary-overdue'></span></div>
+<div>Exploited open: <span data-testid='summary-exploited-open'></span></div>
+<div>Risk: <span data-testid='summary-risk'></span></div>
+<label>Ecosystem <select data-testid='exposures-ecosystem' id='ecoSel'>
+<option value=''></option><option value='plain'>plain</option><option value='wren'>wren</option><option value='heron'>heron</option><option value='crane'>crane</option>
+</select></label>
+<div data-testid='exposures' id='rows'></div>
+</div>
+<script>
+async function load(){
+  const tok=document.getElementById('tok').value;
+  const eco=document.getElementById('ecoSel').value;
+  const err=document.getElementById('err'); const fleet=document.getElementById('fleet');
+  try{
+    const sr=await fetch('/summary',{headers:{'Authorization':'Bearer '+tok}});
+    if(sr.status!==200) throw new Error('not ops token');
+    const s=await sr.json();
+    let url='/exposures?limit=50'+(eco?('&ecosystem='+encodeURIComponent(eco)):'');
+    const er=await fetch(url,{headers:{'Authorization':'Bearer '+tok}});
+    if(er.status!==200) throw new Error('not ops token');
+    const data=await er.json();
+    document.querySelector('[data-testid=summary-day]').textContent=s.day;
+    document.querySelector('[data-testid=summary-open-exposures]').textContent=s.open_exposures;
+    document.querySelector('[data-testid=summary-overdue]').textContent=s.overdue;
+    document.querySelector('[data-testid=summary-exploited-open]').textContent=s.exploited_open;
+    document.querySelector('[data-testid=summary-risk]').textContent=s.risk;
+    const rows=document.getElementById('rows'); rows.innerHTML='';
+    for(const e of data.exposures){
+      const row=document.createElement('div');
+      row.setAttribute('data-testid','exposure-'+e.deployment_id+'/'+e.advisory_id);
+      const pk=document.createElement('span'); pk.setAttribute('data-testid','exposure-'+e.deployment_id+'/'+e.advisory_id+'-package'); pk.textContent=e.ecosystem+' '+e.package;
+      const ver=document.createElement('span'); ver.setAttribute('data-testid','exposure-'+e.deployment_id+'/'+e.advisory_id+'-version'); ver.textContent=e.version;
+      const due=document.createElement('span'); due.setAttribute('data-testid','exposure-'+e.deployment_id+'/'+e.advisory_id+'-due'); due.textContent=e.fix_by;
+      const st=document.createElement('span'); st.setAttribute('data-testid','exposure-'+e.deployment_id+'/'+e.advisory_id+'-state'); st.textContent=e.exploited?'exploited':(e.overdue?'overdue':'open');
+      row.append(pk,document.createTextNode(' '),ver,document.createTextNode(' '),due,document.createTextNode(' '),st);
+      rows.appendChild(row);
+    }
+    err.style.display='none'; fleet.style.display='block';
+  }catch(ex){
+    err.textContent='Error: token is not the ops token'; err.style.display='block'; fleet.style.display='none';
+  }
+}
+document.getElementById('openBtn').addEventListener('click',load);
+document.getElementById('refreshBtn').addEventListener('click',load);
+document.getElementById('ecoSel').addEventListener('change',load);
+</script></body></html>"""
 
 # ---------- DB ----------
 def connect():
@@ -36,9 +139,11 @@ CREATE TABLE IF NOT EXISTS token_history(token TEXT PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS teams(team_id TEXT PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS deployments(deployment_id TEXT PRIMARY KEY, team_id TEXT NOT NULL, criticality INTEGER NOT NULL, windows TEXT NOT NULL, last_scan_day INTEGER, packages TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS changes(deployment_id TEXT NOT NULL, day INTEGER NOT NULL, criticality INTEGER, windows TEXT);
-CREATE TABLE IF NOT EXISTS releases(pkg TEXT NOT NULL, version TEXT NOT NULL, day INTEGER NOT NULL, PRIMARY KEY(pkg,version));
-CREATE TABLE IF NOT EXISTS advisories(advisory_id TEXT PRIMARY KEY, pkg TEXT NOT NULL, ranges TEXT NOT NULL, severity INTEGER NOT NULL, likelihood INTEGER NOT NULL, published_day INTEGER NOT NULL, exploited_day INTEGER);
-CREATE TABLE IF NOT EXISTS exposures(deployment_id TEXT NOT NULL, advisory_id TEXT NOT NULL, pkg TEXT NOT NULL, version TEXT NOT NULL, opened_day INTEGER NOT NULL, fix_by INTEGER NOT NULL, PRIMARY KEY(deployment_id,advisory_id));
+CREATE TABLE IF NOT EXISTS releases(eco TEXT NOT NULL, pkg TEXT NOT NULL, version TEXT NOT NULL, day INTEGER NOT NULL, PRIMARY KEY(eco,pkg,version));
+CREATE TABLE IF NOT EXISTS yanks(eco TEXT NOT NULL, pkg TEXT NOT NULL, version TEXT NOT NULL, day INTEGER NOT NULL, PRIMARY KEY(eco,pkg,version));
+CREATE TABLE IF NOT EXISTS freezes(deployment_id TEXT NOT NULL, frm INTEGER NOT NULL, until INTEGER NOT NULL, day INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS advisories(advisory_id TEXT PRIMARY KEY, eco TEXT NOT NULL, pkg TEXT NOT NULL, ranges TEXT NOT NULL, severity INTEGER NOT NULL, likelihood INTEGER NOT NULL, published_day INTEGER NOT NULL, exploited_day INTEGER);
+CREATE TABLE IF NOT EXISTS exposures(deployment_id TEXT NOT NULL, advisory_id TEXT NOT NULL, eco TEXT NOT NULL, pkg TEXT NOT NULL, version TEXT NOT NULL, opened_day INTEGER NOT NULL, fix_by INTEGER NOT NULL, PRIMARY KEY(deployment_id,advisory_id));
 CREATE TABLE IF NOT EXISTS plans(day INTEGER PRIMARY KEY, slots INTEGER NOT NULL, upgrades TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS idem(caller TEXT NOT NULL, key TEXT NOT NULL, path TEXT NOT NULL, body TEXT NOT NULL, status INTEGER NOT NULL, resp TEXT NOT NULL, PRIMARY KEY(caller,key));
 """)
@@ -51,50 +156,61 @@ def get_maxday(c):
 def set_maxday(c,d):
     if d>get_maxday(c): c.execute("INSERT INTO meta(k,v) VALUES('max_day',?) ON CONFLICT(k) DO UPDATE SET v=excluded.v",(str(d),))
 
-def in_range(v,rng):
-    if rng.get("introduced") is not None and vtuple(v)<vtuple(rng["introduced"]): return False
-    if rng.get("fixed") is not None and not (vtuple(v)<vtuple(rng["fixed"])): return False
+def in_range(v,rng,eco="plain"):
+    if rng.get("introduced") is not None and vorder(eco,v)<vorder(eco,rng["introduced"]): return False
+    if rng.get("fixed") is not None and not (vorder(eco,v)<vorder(eco,rng["fixed"])): return False
     return True
 
 def fix_by(opened,sev):
     return opened + (7 if sev>=90 else 30 if sev>=70 else 90 if sev>=40 else 180)
 
 def dep_obj(c,row):
+    pkgs=[]
+    for e in json.loads(row["packages"]):
+        e=dict(e); e.setdefault("ecosystem","plain")
+        pkgs.append({"ecosystem":e["ecosystem"],"package":e["package"],"version":e["version"]})
+    pkgs.sort(key=lambda x:(x["ecosystem"],x["package"]))
     return {"deployment_id":row["deployment_id"],"team_id":row["team_id"],"criticality":row["criticality"],
-            "windows":json.loads(row["windows"]),"packages":json.loads(row["packages"]),"last_scan_day":row["last_scan_day"]}
+            "windows":json.loads(row["windows"]),"packages":pkgs,"last_scan_day":row["last_scan_day"]}
+
+def find_release(c,eco,pkg,ver):
+    o=vorder(eco,ver)
+    for r in c.execute("SELECT * FROM releases WHERE eco=? AND pkg=?",(eco,pkg)).fetchall():
+        if vorder(eco,r["version"])==o: return r
+    return None
+def is_yanked(c,eco,pkg,ver):
+    o=vorder(eco,ver)
+    return any(vorder(eco,r["version"])==o for r in c.execute("SELECT * FROM yanks WHERE eco=? AND pkg=?",(eco,pkg)).fetchall())
 
 def adv_obj(r):
     if r is None: return None
-    return {"advisory_id":r["advisory_id"],"package":r["pkg"],"ranges":json.loads(r["ranges"]),"severity":r["severity"],"likelihood":r["likelihood"],"published_day":r["published_day"],"exploited_day":r["exploited_day"]}
+    return {"advisory_id":r["advisory_id"],"ecosystem":r["eco"] if "eco" in r.keys() else "plain","package":r["pkg"],"ranges":json.loads(r["ranges"]),"severity":r["severity"],"likelihood":r["likelihood"],"published_day":r["published_day"],"exploited_day":r["exploited_day"]}
 
 def recompute_exposures(c, deployment_id, day):
-    # after scan for that deployment
     dep=c.execute("SELECT * FROM deployments WHERE deployment_id=?",(deployment_id,)).fetchone()
-    pkgs={p["package"]:p["version"] for p in json.loads(dep["packages"])}
-    advs=c.execute("SELECT * FROM advisories").fetchall()
+    pkgs={(p.get("ecosystem","plain"),p["package"]):p["version"] for p in json.loads(dep["packages"])}
     holding={}
-    for a in advs:
-        if a["pkg"] in pkgs and any(in_range(pkgs[a["pkg"]],r) for r in json.loads(a["ranges"])):
-            holding[a["advisory_id"]]=(a,pkgs[a["pkg"]])
+    for a in c.execute("SELECT * FROM advisories").fetchall():
+        k=(a["eco"],a["pkg"])
+        if k in pkgs and any(in_range(pkgs[k],r,a["eco"]) for r in json.loads(a["ranges"])):
+            holding[a["advisory_id"]]=(a,pkgs[k])
     open_rows={r["advisory_id"]:r for r in c.execute("SELECT * FROM exposures WHERE deployment_id=?",(deployment_id,)).fetchall()}
     for aid,row in open_rows.items():
         if aid not in holding:
             c.execute("DELETE FROM exposures WHERE deployment_id=? AND advisory_id=?",(deployment_id,aid))
         else:
-            # same exposure continues; update version/pkg if changed
-            c.execute("UPDATE exposures SET version=?,pkg=? WHERE deployment_id=? AND advisory_id=?",(holding[aid][1],holding[aid][0]["pkg"],deployment_id,aid))
+            c.execute("UPDATE exposures SET version=?,pkg=?,eco=? WHERE deployment_id=? AND advisory_id=?",(holding[aid][1],holding[aid][0]["pkg"],holding[aid][0]["eco"],deployment_id,aid))
     for aid,(a,ver) in holding.items():
         if aid not in open_rows:
-            fb=fix_by(day,a["severity"])
-            c.execute("INSERT INTO exposures(deployment_id,advisory_id,pkg,version,opened_day,fix_by) VALUES(?,?,?,?,?,?)",(deployment_id,aid,a["pkg"],ver,day,fb))
+            c.execute("INSERT INTO exposures(deployment_id,advisory_id,eco,pkg,version,opened_day,fix_by) VALUES(?,?,?,?,?,?,?)",(deployment_id,aid,a["eco"],a["pkg"],ver,day,fix_by(day,a["severity"])))
 
 def recompute_for_new_advisory(c, adv_row, day):
-    advs_pkg=adv_row["pkg"]; ranges=json.loads(adv_row["ranges"])
+    ranges=json.loads(adv_row["ranges"]); eco=adv_row["eco"]
     for dep in c.execute("SELECT * FROM deployments").fetchall():
-        pkgs={p["package"]:p["version"] for p in json.loads(dep["packages"])}
-        if advs_pkg in pkgs and any(in_range(pkgs[advs_pkg],r) for r in ranges):
-            fb=fix_by(day,adv_row["severity"])
-            c.execute("INSERT OR IGNORE INTO exposures(deployment_id,advisory_id,pkg,version,opened_day,fix_by) VALUES(?,?,?,?,?,?)",(dep["deployment_id"],adv_row["advisory_id"],advs_pkg,pkgs[advs_pkg],day,fb))
+        pkgs={(p.get("ecosystem","plain"),p["package"]):p["version"] for p in json.loads(dep["packages"])}
+        k=(eco,adv_row["pkg"])
+        if k in pkgs and any(in_range(pkgs[k],r,eco) for r in ranges):
+            c.execute("INSERT OR IGNORE INTO exposures(deployment_id,advisory_id,eco,pkg,version,opened_day,fix_by) VALUES(?,?,?,?,?,?,?)",(dep["deployment_id"],adv_row["advisory_id"],eco,adv_row["pkg"],pkgs[k],day,fix_by(day,adv_row["severity"])))
 
 def weight(c, exp_row, dep_row, adv_row, d):
     crit=dep_row["criticality"]
@@ -169,7 +285,7 @@ def h_reset(c, body):
         dep_ids.append(d["deployment_id"])
     if len(set(dep_ids))!=len(dep_ids): E422()
     # wipe in same transaction (caller wraps)
-    for tbl in ["tokens","token_history","teams","deployments","changes","releases","advisories","exposures","plans","idem"]:
+    for tbl in ["tokens","token_history","teams","deployments","changes","releases","yanks","freezes","advisories","exposures","plans","idem"]:
         c.execute(f"DELETE FROM {tbl}")
     c.execute("DELETE FROM meta")
     c.execute("INSERT INTO meta(k,v) VALUES('max_day','0')")
@@ -201,39 +317,58 @@ def export_state(c):
     st["exposures"]=[dict(r) for r in c.execute("SELECT * FROM exposures ORDER BY deployment_id,advisory_id").fetchall()]
     st["plans"]=[dict(r) for r in c.execute("SELECT * FROM plans ORDER BY day").fetchall()]
     st["idem"]=[dict(r) for r in c.execute("SELECT * FROM idem ORDER BY caller,key").fetchall()]
+    st["yanks"]=[dict(r) for r in c.execute("SELECT * FROM yanks ORDER BY eco,pkg,version").fetchall()]
+    st["freezes"]=[dict(r) for r in c.execute("SELECT * FROM freezes ORDER BY deployment_id,frm,until,day").fetchall()]
     r=c.execute("SELECT v FROM meta WHERE k='init_crit'").fetchone()
     st["init_crit"]=json.loads(r["v"]) if r else {}
     return st
 
 def h_import(c, body):
     if not isinstance(body,dict) or set(body.keys())!={"format","state","checksum"}: E422()
-    if body["format"]!="exposure-stage1-v1": E422()
+    if body["format"] not in ("exposure-stage1-v1","exposure-stage2-v1"): E422()
     st=body["state"]
     if not isinstance(st,dict): E422()
     canon=json.dumps(st,sort_keys=True,separators=(',',':'))
     if hashlib.sha256(canon.encode()).hexdigest()!=body["checksum"]: E422("checksum")
-    # structural sanity
-    need=["max_day","tokens","token_history","teams","deployments","changes","releases","advisories","exposures","plans","idem","init_crit"]
+    v1 = body["format"]=="exposure-stage1-v1"
+    need=["max_day","tokens","token_history","teams","deployments","changes","releases","advisories","exposures","plans","idem","init_crit"] + ([] if v1 else ["yanks","freezes"])
     if set(st.keys())!=set(need): E422()
     if not is_int(st["max_day"]) or st["max_day"]<0: E422()
     for k in need[1:]:
         if not isinstance(st[k],(list,dict)): E422()
     try:
-        for tbl in ["tokens","token_history","teams","deployments","changes","releases","advisories","exposures","plans","idem"]:
+        # normalize v1 -> v2 shapes
+        def norm_pkgs(raw):
+            out=[]
+            for e in json.loads(raw):
+                e=dict(e); e.setdefault("ecosystem","plain"); out.append(e)
+            out.sort(key=lambda x:(x.get("ecosystem","plain"),x["package"]))
+            return json.dumps(out)
+        for tbl in ["tokens","token_history","teams","deployments","changes","releases","yanks","freezes","advisories","exposures","plans","idem"]:
             c.execute(f"DELETE FROM {tbl}")
         c.execute("DELETE FROM meta")
         c.execute("INSERT INTO meta(k,v) VALUES('max_day',?)",(str(st["max_day"]),))
         c.execute("INSERT INTO meta(k,v) VALUES('init_crit',?)",(json.dumps(st["init_crit"]),))
         for r in st["tokens"]: c.execute("INSERT INTO tokens(token,caller) VALUES(?,?)",(r["token"],r["caller"]))
-        for t in st["token_history"]: c.execute("INSERT INTO token_history(token) VALUES(?)",(t,))
-        for t in st["teams"]: c.execute("INSERT INTO teams(team_id) VALUES(?)",(t,))
-        for r in st["deployments"]: c.execute("INSERT INTO deployments VALUES(?,?,?,?,?,?)",(r["deployment_id"],r["team_id"],r["criticality"],r["windows"],r["last_scan_day"],r["packages"]))
+        for tk in st["token_history"]: c.execute("INSERT INTO token_history(token) VALUES(?)",(tk,))
+        for tk in st["teams"]: c.execute("INSERT INTO teams(team_id) VALUES(?)",(tk,))
+        for r in st["deployments"]: c.execute("INSERT INTO deployments VALUES(?,?,?,?,?,?)",(r["deployment_id"],r["team_id"],r["criticality"],r["windows"],r["last_scan_day"],norm_pkgs(r["packages"])))
         for r in st["changes"]: c.execute("INSERT INTO changes(deployment_id,day,criticality,windows) VALUES(?,?,?,?)",(r["deployment_id"],r["day"],r["criticality"],r["windows"]))
-        for r in st["releases"]: c.execute("INSERT INTO releases VALUES(?,?,?)",(r["pkg"],r["version"],r["day"]))
-        for r in st["advisories"]: c.execute("INSERT INTO advisories VALUES(?,?,?,?,?,?,?)",(r["advisory_id"],r["pkg"],r["ranges"],r["severity"],r["likelihood"],r["published_day"],r["exploited_day"]))
-        for r in st["exposures"]: c.execute("INSERT INTO exposures VALUES(?,?,?,?,?,?)",(r["deployment_id"],r["advisory_id"],r["pkg"],r["version"],r["opened_day"],r["fix_by"]))
-        for r in st["plans"]: c.execute("INSERT INTO plans VALUES(?,?,?)",(r["day"],r["slots"],r["upgrades"]))
+        for r in st["releases"]:
+            eco=r.get("eco","plain"); c.execute("INSERT INTO releases VALUES(?,?,?,?)",(eco,r["pkg"],r["version"],r["day"]))
+        for r in st.get("yanks",[]): c.execute("INSERT INTO yanks VALUES(?,?,?,?)",(r["eco"],r["pkg"],r["version"],r["day"]))
+        for r in st.get("freezes",[]): c.execute("INSERT INTO freezes VALUES(?,?,?,?)",(r["deployment_id"],r["frm"],r["until"],r["day"]))
+        for r in st["advisories"]:
+            eco=r.get("eco","plain"); c.execute("INSERT INTO advisories VALUES(?,?,?,?,?,?,?,?)",(r["advisory_id"],eco,r["pkg"],r["ranges"],r["severity"],r["likelihood"],r["published_day"],r["exploited_day"]))
+        adv_eco={r["advisory_id"]:r.get("eco","plain") for r in st["advisories"]}
+        for r in st["exposures"]:
+            eco=r.get("eco",adv_eco.get(r["advisory_id"],"plain")); c.execute("INSERT INTO exposures VALUES(?,?,?,?,?,?,?)",(r["deployment_id"],r["advisory_id"],eco,r["pkg"],r["version"],r["opened_day"],r["fix_by"]))
+        for r in st["plans"]:
+            up=json.loads(r["upgrades"])
+            for u in up: u.setdefault("ecosystem","plain")
+            c.execute("INSERT INTO plans VALUES(?,?,?)",(r["day"],r["slots"],json.dumps(up)))
         for r in st["idem"]: c.execute("INSERT INTO idem VALUES(?,?,?,?,?,?)",(r["caller"],r["key"],r["path"],r["body"],r["status"],r["resp"]))
+    except Err: raise
     except Exception as e:
         raise Err(422,"validation_failed",str(e))
     return 204,None
@@ -271,6 +406,7 @@ def handle(method, path, query, headers, raw):
     c=DB
     # health
     if path=="/health" and method=="GET": return 200,{"status":"ok"}
+    if path=="/dashboard" and method=="GET": return 200,{"__html__":DASHBOARD_HTML}
     if path.startswith("/_test/"):
         if method=="POST" and path=="/_test/reset":
             body=parse_json(raw)
@@ -278,7 +414,7 @@ def handle(method, path, query, headers, raw):
         if method=="GET" and path=="/_test/export":
             st=export_state(c)
             canon=json.dumps(st,sort_keys=True,separators=(',',':'))
-            return 200,{"format":"exposure-stage1-v1","state":st,"checksum":hashlib.sha256(canon.encode()).hexdigest()}
+            return 200,{"format":"exposure-stage2-v1","state":st,"checksum":hashlib.sha256(canon.encode()).hexdigest()}
         if method=="POST" and path=="/_test/import":
             body=parse_json(raw)
             return h_import(c,body)
@@ -356,36 +492,72 @@ def handle(method, path, query, headers, raw):
 
     if method=="POST" and path=="/releases":
         if kind!="feed": E403()
-        body=body_json(); check_obj(body,{"package","version","day"},{"package","version","day"})
+        body=body_json(); check_obj(body,{"ecosystem","package","version","day"},{"package","version","day"})
+        eco=eco_of(body)
         if not valid_pkg(body["package"]): E422()
-        if not valid_version(body["version"]): E422()
+        if not valid_version(body["version"],eco): E422()
         check_day(body); key=idem_key()
         def fn():
             stale_check(c,body["day"])
-            if c.execute("SELECT 1 FROM releases WHERE pkg=? AND version=?",(body["package"],body["version"])).fetchone(): E409("already_released")
-            c.execute("INSERT INTO releases VALUES(?,?,?)",(body["package"],body["version"],body["day"]))
+            if find_release(c,eco,body["package"],body["version"]): E409("already_released")
+            c.execute("INSERT INTO releases VALUES(?,?,?,?)",(eco,body["package"],body["version"],body["day"]))
             set_maxday(c,body["day"])
-            return 201,{"release":{"package":body["package"],"version":body["version"],"day":body["day"]}}
+            return 201,{"release":{"ecosystem":eco,"package":body["package"],"version":body["version"],"day":body["day"]}}
+        s,o,_=with_idem(c,caller,key,path,raw,fn); return s,o
+
+    if method=="POST" and path=="/yanks":
+        if kind!="feed": E403()
+        body=body_json(); check_obj(body,{"ecosystem","package","version","day"},{"package","version","day"})
+        eco=eco_of(body)
+        if not valid_pkg(body["package"]): E422()
+        if not valid_version(body["version"],eco): E422()
+        check_day(body); key=idem_key()
+        def fn():
+            stale_check(c,body["day"])
+            rel=find_release(c,eco,body["package"],body["version"])
+            if not rel: E409("unknown_release")
+            if is_yanked(c,eco,body["package"],rel["version"]): E409("already_yanked")
+            c.execute("INSERT INTO yanks VALUES(?,?,?,?)",(eco,body["package"],rel["version"],body["day"]))
+            set_maxday(c,body["day"])
+            return 200,{"yank":{"ecosystem":eco,"package":body["package"],"version":rel["version"],"day":body["day"]}}
+        s,o,_=with_idem(c,caller,key,path,raw,fn); return s,o
+
+    if method=="POST" and path=="/freezes":
+        if kind not in ("team","ops"): E403()
+        body=body_json(); check_obj(body,{"deployment_id","from","until","day"},{"deployment_id","from","until","day"})
+        if not valid_id(body["deployment_id"]): E422()
+        check_day(body)
+        if not is_int(body["from"]) or not is_int(body["until"]) or body["from"]<body["day"] or body["until"]<body["from"]: E422()
+        key=idem_key()
+        def fn():
+            stale_check(c,body["day"])
+            dep=c.execute("SELECT * FROM deployments WHERE deployment_id=?",(body["deployment_id"],)).fetchone()
+            if not dep: E404()
+            if kind=="team" and caller!="team:"+dep["team_id"]: E404()
+            c.execute("INSERT INTO freezes VALUES(?,?,?,?)",(body["deployment_id"],body["from"],body["until"],body["day"]))
+            set_maxday(c,body["day"])
+            return 201,{"freeze":{"deployment_id":body["deployment_id"],"from":body["from"],"until":body["until"],"day":body["day"]}}
         s,o,_=with_idem(c,caller,key,path,raw,fn); return s,o
 
     if method=="POST" and path=="/advisories":
         if kind!="feed": E403()
-        body=body_json(); check_obj(body,{"advisory_id","package","ranges","severity","likelihood","day"},{"advisory_id","package","ranges","severity","likelihood","day"})
+        body=body_json(); check_obj(body,{"advisory_id","ecosystem","package","ranges","severity","likelihood","day"},{"advisory_id","package","ranges","severity","likelihood","day"})
+        eco=eco_of(body)
         if not valid_id(body["advisory_id"]): E422()
         if not valid_pkg(body["package"]): E422()
         if not isinstance(body["ranges"],list) or not (1<=len(body["ranges"])<=10): E422()
         for r in body["ranges"]:
             if not isinstance(r,dict) or set(r.keys())!={"introduced","fixed"}: E422()
             for f in ("introduced","fixed"):
-                if r[f] is not None and not valid_version(r[f]): E422()
-            if r["introduced"] is not None and r["fixed"] is not None and not (vtuple(r["introduced"])<vtuple(r["fixed"])): E422()
+                if r[f] is not None and not valid_version(r[f],eco): E422()
+            if r["introduced"] is not None and r["fixed"] is not None and not (vorder(eco,r["introduced"])<vorder(eco,r["fixed"])): E422()
         if not is_int(body["severity"]) or not (0<=body["severity"]<=100): E422()
         if not is_int(body["likelihood"]) or not (0<=body["likelihood"]<=1000): E422()
         check_day(body); key=idem_key()
         def fn():
             stale_check(c,body["day"])
             if c.execute("SELECT 1 FROM advisories WHERE advisory_id=?",(body["advisory_id"],)).fetchone(): E409("already_exists")
-            c.execute("INSERT INTO advisories VALUES(?,?,?,?,?,?,NULL)",(body["advisory_id"],body["package"],json.dumps(body["ranges"]),body["severity"],body["likelihood"],body["day"]))
+            c.execute("INSERT INTO advisories VALUES(?,?,?,?,?,?,?,NULL)",(body["advisory_id"],eco,body["package"],json.dumps(body["ranges"]),body["severity"],body["likelihood"],body["day"]))
             row=c.execute("SELECT * FROM advisories WHERE advisory_id=?",(body["advisory_id"],)).fetchone()
             recompute_for_new_advisory(c,row,body["day"])
             set_maxday(c,body["day"])
@@ -419,18 +591,20 @@ def handle(method, path, query, headers, raw):
         if not dep: E404()
         body=body_json(); check_obj(body,{"day","packages"},{"day","packages"}); check_day(body)
         if not isinstance(body["packages"],list): E422()
-        seen=set()
+        seen=set(); norm=[]
         for p in body["packages"]:
-            if not isinstance(p,dict) or set(p.keys())!={"package","version"}: E422()
-            if not valid_pkg(p["package"]) or not valid_version(p["version"]): E422()
-            if p["package"] in seen: E422("duplicate package")
-            seen.add(p["package"])
+            if not isinstance(p,dict) or set(p.keys())-{"ecosystem","package","version"} or not {"package","version"}<=set(p.keys()): E422()
+            eco=eco_of(p)
+            if not valid_pkg(p["package"]) or not valid_version(p["version"],eco): E422()
+            k=(eco,p["package"])
+            if k in seen: E422("duplicate package")
+            seen.add(k); norm.append({"ecosystem":eco,"package":p["package"],"version":p["version"]})
         key=idem_key()
         def fn():
             stale_check(c,body["day"])
-            for p in body["packages"]:
-                if not c.execute("SELECT 1 FROM releases WHERE pkg=? AND version=?",(p["package"],p["version"])).fetchone(): E409("unknown_release")
-            pkgs=sorted(body["packages"],key=lambda x:x["package"])
+            for e in norm:
+                if not find_release(c,e["ecosystem"],e["package"],e["version"]): E409("unknown_release")
+            pkgs=sorted(norm,key=lambda x:(x["ecosystem"],x["package"]))
             c.execute("UPDATE deployments SET packages=?,last_scan_day=? WHERE deployment_id=?",(json.dumps(pkgs),body["day"],parts[1]))
             recompute_exposures(c,parts[1],body["day"])
             set_maxday(c,body["day"])
@@ -474,7 +648,7 @@ def handle(method, path, query, headers, raw):
         if kind not in ("team","ops"): E403()
         # query validation
         for k in query.keys():
-            if k not in ("deployment_id","limit","after"): E422("query")
+            if k not in ("deployment_id","limit","after","ecosystem"): E422("query")
         limit=100
         if "limit" in query:
             try: limit=int(query["limit"][0])
@@ -488,6 +662,10 @@ def handle(method, path, query, headers, raw):
             d1,a1=a.split("/")
             if not d1 or not a1: E422()
             after=(d1,a1)
+        eco_filter=None
+        if "ecosystem" in query:
+            eco_filter=query["ecosystem"][0]
+            if eco_filter not in ECOS: E422("ecosystem")
         dep_filter=None
         if "deployment_id" in query:
             dep_filter=query["deployment_id"][0]
@@ -503,7 +681,8 @@ def handle(method, path, query, headers, raw):
             if dep_filter and r["deployment_id"]!=dep_filter: continue
             adv=c.execute("SELECT * FROM advisories WHERE advisory_id=?",(r["advisory_id"],)).fetchone()
             if after and not ((r["deployment_id"],r["advisory_id"])>after): continue
-            out.append({"deployment_id":r["deployment_id"],"advisory_id":r["advisory_id"],"package":r["pkg"],"version":r["version"],"opened_day":r["opened_day"],"fix_by":r["fix_by"],"exploited":adv["exploited_day"] is not None,"overdue":maxday>r["fix_by"]})
+            if eco_filter and (r["eco"] if "eco" in r.keys() else adv["eco"])!=eco_filter: continue
+            out.append({"deployment_id":r["deployment_id"],"advisory_id":r["advisory_id"],"ecosystem":r["eco"] if "eco" in r.keys() else adv["eco"],"package":r["pkg"],"version":r["version"],"opened_day":r["opened_day"],"fix_by":r["fix_by"],"exploited":adv["exploited_day"] is not None,"overdue":maxday>r["fix_by"]})
         has_more=len(out)>limit
         return 200,{"exposures":out[:limit],"has_more":has_more}
 
@@ -517,28 +696,38 @@ def handle(method, path, query, headers, raw):
             stale_check(c,body["day"])
             if c.execute("SELECT 1 FROM plans WHERE day=?",(body["day"],)).fetchone(): E409("already_planned")
             d=body["day"]; slots=body["slots"]
+            frozen={r["deployment_id"] for r in c.execute("SELECT deployment_id FROM freezes WHERE frm<=? AND until>=?",(d,d)).fetchall()}
             candidates=[]
             for r in c.execute("SELECT * FROM exposures ORDER BY deployment_id,advisory_id").fetchall():
                 dep=c.execute("SELECT * FROM deployments WHERE deployment_id=?",(r["deployment_id"],)).fetchone()
                 if d%7 not in json.loads(dep["windows"]): continue
+                if r["deployment_id"] in frozen: continue
                 adv=c.execute("SELECT * FROM advisories WHERE advisory_id=?",(r["advisory_id"],)).fetchone()
-                cur_ver=r["version"]
-                # some released newer that closes?
-                rels=c.execute("SELECT * FROM releases WHERE pkg=?",(r["pkg"],)).fetchall()
-                closing=[rel["version"] for rel in rels if vtuple(rel["version"])>vtuple(cur_ver) and not any(in_range(rel["version"],rng) for rng in json.loads(adv["ranges"]))]
+                eco=r["eco"]; cur=r["version"]
+                rels=[rel for rel in c.execute("SELECT * FROM releases WHERE eco=? AND pkg=?",(eco,r["pkg"])).fetchall() if not is_yanked(c,eco,r["pkg"],rel["version"])]
+                closing=[rel["version"] for rel in rels if vorder(eco,rel["version"])>vorder(eco,cur) and not any(in_range(rel["version"],rng,eco) for rng in json.loads(adv["ranges"]))]
                 if not closing: continue
-                w=weight(c,r,dep,adv,d)
-                candidates.append(( -w, r["deployment_id"], r["advisory_id"], dep, adv, r, sorted(closing,key=vtuple)))
-            candidates.sort(key=lambda x:(x[0],x[1],x[2]))
+                relmap={vorder(eco,rel["version"]):rel["version"] for rel in rels}
+                closing_sorted=sorted({vorder(eco,v) for v in closing})
+                candidates.append((r["deployment_id"],r["advisory_id"],dep,adv,r,eco,closing_sorted,relmap))
+            # rank by weight desc, tie dep, adv
+            def wkey(x):
+                dep_id,adv_id,dep,adv,r,eco,cs,rm=x
+                return (-weight(c,r,dep,adv,d),dep_id,adv_id)
+            candidates.sort(key=wkey)
             upgrades=[]; used=set()
-            for negw,dep_id,adv_id,dep,adv,r,closing in candidates:
-                if len(upgrades)>=slots: break
-                k=(dep_id,r["pkg"])
+            def slot_cost(ups):
+                grouped={(u["ecosystem"],u["package"],vorder(u["ecosystem"],u["version"])) for u in ups if u["ecosystem"]!="plain"}
+                return len(grouped)+sum(1 for u in ups if u["ecosystem"]=="plain")
+            for dep_id,adv_id,dep,adv,r,eco,closing_sorted,relmap in candidates:
+                k=(dep_id,eco,r["pkg"])
                 if k in used: continue
-                # oldest released newer ... that lies outside every range of that advisory = closing[0] but must be newer than current (already)
-                # also ensure that version is the oldest such overall: closing sorted
-                upgrades.append({"deployment_id":dep_id,"package":r["pkg"],"version":closing[0]})
-                used.add(k)
+                chosen=None
+                for o in closing_sorted:
+                    cand={"deployment_id":dep_id,"ecosystem":eco,"package":r["pkg"],"version":relmap[o]}
+                    if slot_cost(upgrades+[cand])<=slots: chosen=cand; break
+                if chosen:
+                    upgrades.append(chosen); used.add(k)
             c.execute("INSERT INTO plans VALUES(?,?,?)",(d,slots,json.dumps(upgrades)))
             set_maxday(c,body["day"])
             return 201,{"plan":{"day":d,"slots":slots,"upgrades":upgrades}}
@@ -630,9 +819,12 @@ def _handle2(self):
             try: c.execute("ROLLBACK")
             except: pass
             status=500; obj={"error":{"code":"internal","message":str(e)}}
-    body=b'' if obj is None or status==204 else json.dumps(obj).encode()
+    if isinstance(obj,dict) and "__html__" in obj:
+        body=obj["__html__"].encode(); ctype="text/html; charset=utf-8"
+    else:
+        body=b'' if obj is None or status==204 else json.dumps(obj).encode(); ctype="application/json"
     self.send_response(status)
-    self.send_header("Content-Type","application/json")
+    self.send_header("Content-Type",ctype)
     self.send_header("Content-Length",str(len(body)))
     self.end_headers()
     if body: self.wfile.write(body)
