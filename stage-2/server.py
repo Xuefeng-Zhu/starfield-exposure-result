@@ -5,7 +5,7 @@ from urllib.parse import parse_qs, unquote, urlsplit
 
 from contract import Failure, decode, require, reset
 from fleet import Fleet
-from storage import Store, encode, export
+from storage import Store, encode, export, header
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -61,7 +61,7 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/_test/reset":
             data = decode(raw)
             reset(data)
-            store.replace([encode(data)], Fleet(data))
+            store.replace([header(data)], Fleet(data))
             return 204, None
         if path == "/_test/import":
             store.restore(decode(raw))

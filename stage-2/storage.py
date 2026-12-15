@@ -9,7 +9,7 @@ import threading
 import zlib
 from contextlib import contextmanager
 
-from contract import Failure, decode, fields, require, reset
+from contract import Failure, decode, fields, require, reset, number
 from fleet import Fleet
 
 
@@ -41,13 +41,13 @@ class History:
 
 def export(blocks):
     packed = b"".join(blocks)
-    return {"format": "exposure-1", "sha256": hashlib.sha256(packed).hexdigest(),
+    return {"format": "exposure-2", "sha256": hashlib.sha256(packed).hexdigest(),
             "events": base64.b64encode(packed).decode("ascii")}
 
 
 def unpack(doc):
     fields(doc, ("format", "sha256", "events"))
-    require(doc["format"] == "exposure-1" and type(doc["events"]) is str)
+    require(doc["format"] in ("exposure-1", "exposure-2") and type(doc["events"]) is str)
     try:
         packed = base64.b64decode(doc["events"], validate=True)
         require(hashlib.sha256(packed).hexdigest() == doc["sha256"])
@@ -62,8 +62,36 @@ def unpack(doc):
         raise Failure() from None
 
 
+def header(initial, legacy=0):
+    # The initial segment of a migrated log has the stage-1 response shape.
+    return encode({"initial": initial, "legacy": legacy})
+
+
+def legacy_plan(path, body, plan):
+    require(path not in ("/freezes", "/yanks"))
+    require(type(body) is dict and "ecosystem" not in body)
+    rows = body.get("packages", [])
+    require(type(rows) is list and all(type(r) is dict and "ecosystem" not in r for r in rows))
+    if plan is not None:
+        require(type(plan) is list)
+        for u in plan:
+            fields(u, ("deployment_id", "package", "version"))
+        return [dict(u, ecosystem="plain") for u in plan]
+
+
+def old_record(value):
+    if isinstance(value, dict):
+        return {k: old_record(v) for k, v in value.items() if k != "ecosystem"}
+    if isinstance(value, list):
+        return [old_record(v) for v in value]
+    return value
+
+
 def replay(events):
-    initial = decode(next(events, b""))
+    info = decode(next(events, b""))
+    fields(info, ("initial", "legacy"))
+    initial, legacy = info["initial"], info["legacy"]
+    number(legacy)
     if initial is not None:
         reset(initial)
     fleet = Fleet(initial)
@@ -72,8 +100,15 @@ def replay(events):
         require(type(row) is list and len(row) == 5)
         who, key, path, body, plan = row
         require(type(who) is str and who in fleet.tokens and type(path) is str)
+        if legacy:
+            plan = legacy_plan(path, body, plan)
         response, fresh = fleet.submit(who, key, path, body, plan)
         require(fresh and plan == selected(response))
+        if legacy:
+            status, data = response
+            fleet.replies[who, key] = path, body, (status, old_record(data))
+            legacy -= 1
+    require(legacy == 0)
     return fleet
 
 
@@ -122,7 +157,7 @@ class Store:
         self.db.execute("PRAGMA synchronous=FULL")
         self.db.execute("CREATE TABLE IF NOT EXISTS log (seq INTEGER PRIMARY KEY, event BLOB)")
         if not self.db.execute("SELECT 1 FROM log LIMIT 1").fetchone():
-            self.db.execute("INSERT INTO log(event) VALUES (?)", (encode(None),))
+            self.db.execute("INSERT INTO log(event) VALUES (?)", (header(None),))
         self.history = History()
         self.fleet = replay(self.events())
 
@@ -145,6 +180,9 @@ class Store:
     def restore(self, doc):
         try:
             events = list(unpack(doc))
+            require(events)
+            if doc["format"] == "exposure-1":
+                events[0] = header(decode(events[0]), len(events) - 1)
             fleet = replay(iter(events))
         except Failure:
             raise Failure() from None
