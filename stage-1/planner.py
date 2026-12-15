@@ -71,6 +71,7 @@ def upgrades(fleet, day, slots):
             target = choices[key]
             if target is not None:
                 benefit = (current + target[0]) * deployment["criticality"]
-                ranking.append((benefit * (wait + 3), did, name, target[2]))
+                # Give scarce windows a modest premium over a month of risk.
+                ranking.append((benefit * (wait + 30), did, name, target[2]))
     return [dict(deployment_id=did, package=name, version=v)
             for _, did, name, v in nlargest(slots, ranking)]
