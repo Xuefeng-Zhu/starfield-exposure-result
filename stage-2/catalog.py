@@ -2,16 +2,16 @@
 from bisect import bisect_left
 from collections import defaultdict
 
-from contract import version
+from versions import version
 
 
-def intervals(ranges, keys):
+def intervals(ranges, keys, eco):
     """Merge an advisory's ranges into disjoint half-open release indices."""
     spans = []
     for r in ranges:
         start, end = r["introduced"], r["fixed"]
-        left = bisect_left(keys, version(start)) if start else 0
-        right = bisect_left(keys, version(end)) if end else len(keys)
+        left = bisect_left(keys, version(eco, start)) if start else 0
+        right = bisect_left(keys, version(eco, end)) if end else len(keys)
         if left < right:
             spans.append((left, right))
     merged = []
@@ -24,13 +24,18 @@ def intervals(ranges, keys):
 
 
 class Package:
-    def __init__(self):
-        self.releases = set()
+    def __init__(self, eco):
+        self.eco = eco
+        self.releases = {}
+        self.yanked = set()
         self.ranges = {}
         self._coverage = None
 
+    def released(self, v):
+        return self.releases.get(version(self.eco, v))
+
     def publish(self, v):
-        self.releases.add(v)
+        self.releases[version(self.eco, v)] = v
         self._coverage = None
 
     def advise(self, aid, ranges):
@@ -50,12 +55,13 @@ class Package:
         return self._spans
 
     def _index(self):
-        ordered = sorted(self.releases, key=version)
-        keys = list(map(version, ordered))
+        eco = self.eco
+        keys = sorted(self.releases)
+        ordered = [self.releases[k] for k in keys]
         changes = defaultdict(set)
         self._spans = {}
         for aid, ranges in self.ranges.items():
-            self._spans[aid] = intervals(ranges, keys)
+            self._spans[aid] = intervals(ranges, keys, eco)
             for left, right in self._spans[aid]:
                 changes[left].add(aid)
                 changes[right].add(aid)

@@ -2,14 +2,11 @@
 import json
 import re
 import sys
-from functools import lru_cache
+from versions import ECOSYSTEMS, version
 
 sys.set_int_max_str_digits(0)  # Days are unbounded integers.
 ID = re.compile(r"[A-Za-z0-9_.:-]{1,64}")
 NAME = re.compile(r"[a-z0-9][a-z0-9-]{0,63}")
-PART = r"(?:0|[1-9][0-9]{0,8})"
-VERSION = re.compile(rf"{PART}\.{PART}\.{PART}")
-
 # (path expression, operation, permitted roles)
 ROUTES = {
     "GET": [
@@ -19,6 +16,8 @@ ROUTES = {
         (r"/summary", "summary", ("ops",)),
     ],
     "POST": [
+        (r"/yanks", "yanks", ("feed",)),
+        (r"/freezes", "freezes", ("team", "ops")),
         (r"/tokens", "tokens", ("ops",)),
         (r"/releases", "releases", ("feed",)),
         (r"/advisories", "advisories", ("feed",)),
@@ -85,15 +84,21 @@ def string(s, pattern=None):
                                     or not re.search(r"[\ud800-\udfff]", s)))
 
 
-@lru_cache(maxsize=16384)
-def version(s):
-    string(s, VERSION)
-    return tuple(map(int, s.split(".")))
-
-
-def check_version(s):
+def check_version(eco, s):
     require(type(s) is str)
-    version(s)
+    try:
+        return version(eco, s)
+    except ValueError:
+        raise Failure() from None
+
+
+def check_package(row):
+    string(row["package"], NAME)
+    eco = row.get("ecosystem", "plain")
+    require(eco in ECOSYSTEMS)
+    if "version" in row:
+        check_version(eco, row["version"])
+    return eco
 
 
 def settings(row):
@@ -136,14 +141,18 @@ def mutation(op, b, key):
     number(b["day"])
     string(key)
     require(len(key) <= 200)
-    if op == "releases":
-        fields(b, ("day", "version", "package"))
-        string(b["package"], NAME)
-        check_version(b["version"])
+    if op in ("releases", "yanks"):
+        fields(b, ("day", "version", "package"), ("ecosystem",))
+        check_package(b)
+    elif op == "freezes":
+        fields(b, ("day", "deployment_id", "from", "until"))
+        string(b["deployment_id"], ID)
+        number(b["from"], b["day"])
+        number(b["until"], b["from"])
     elif op == "advisories":
-        fields(b, ("day", "advisory_id", "package", "severity", "likelihood", "ranges"))
+        fields(b, ("day", "advisory_id", "package", "severity", "likelihood", "ranges"), ("ecosystem",))
         string(b["advisory_id"], ID)
-        string(b["package"], NAME)
+        eco = check_package(b)
         number(b["severity"], 0, 100)
         number(b["likelihood"], 0, 1000)
         require(type(b["ranges"]) is list and 1 <= len(b["ranges"]) <= 10)
@@ -151,10 +160,10 @@ def mutation(op, b, key):
             fields(r, ("introduced", "fixed"))
             a, z = r["introduced"], r["fixed"]
             if a is not None:
-                check_version(a)
+                check_version(eco, a)
             if z is not None:
-                check_version(z)
-            require(a is None or z is None or version(a) < version(z))
+                check_version(eco, z)
+            require(a is None or z is None or version(eco, a) < version(eco, z))
     elif op == "exploited":
         fields(b, ("day",))
     elif op == "tokens":
@@ -170,11 +179,10 @@ def mutation(op, b, key):
         require(type(b["packages"]) is list)
         names = set()
         for row in b["packages"]:
-            fields(row, ("package", "version"))
-            string(row["package"], NAME)
-            check_version(row["version"])
-            require(row["package"] not in names)
-            names.add(row["package"])
+            fields(row, ("package", "version"), ("ecosystem",))
+            identity = check_package(row), row["package"]
+            require(identity not in names)
+            names.add(identity)
     elif op == "changes":
         fields(b, ("day",), ("windows", "criticality"))
         require(len(b) > 1)
