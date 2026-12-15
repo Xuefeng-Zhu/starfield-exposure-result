@@ -6,14 +6,14 @@ Run the following commands from that folder. The internal bridge lets the host r
 ```sh
 docker build -t exposure-r3-1 .
 docker network create --internal exposure-r3-1-local
-docker run -d --name exposure-r3-1 --network exposure-r3-1-local --cpus 2 --memory 3g -e PORT=8080 -p 127.0.0.1:18081:8080 exposure-r3-1
+docker run -d --name exposure-r3-1 --network exposure-r3-1-local --cpus 2 --memory 3g -e PORT=8187 -p 127.0.0.1:18081:8187 exposure-r3-1
 ```
 
 To check readiness from the host, use the bridge IP. Docker can omit the published port on an internal network.
 
 ```sh
 addr=$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' exposure-r3-1)
-curl --fail --noproxy '*' "http://$addr:8080/health"
+curl --retry 10 --retry-connrefused --retry-delay 1 --fail --noproxy '*' "http://$addr:8187/health"
 ```
 
 The service accepts a JSON fleet via `POST /_test/reset`. Keep this test network private. The unauthenticated export contains the entire event history, including credentials. Protect it like the database.
