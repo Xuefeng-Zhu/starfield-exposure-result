@@ -2,7 +2,8 @@
 from heapq import nlargest
 from itertools import accumulate
 
-from contract import fields, require, version
+from contract import fields, require, check_version
+from versions import ECOSYSTEMS, key, version
 
 
 def urgency(a, day):
@@ -22,6 +23,7 @@ class Targets:
         self.index = {v: i for i, v in enumerate(self.versions)}
         self.spans = package.spans
         self.weights = weights
+        self.yanked = package.yanked
         change = [0] * (len(self.versions) + 1)
         for aid, spans in self.spans.items():
             for left, right in spans:
@@ -53,7 +55,7 @@ class Targets:
         for i in range(n):
             continuing += count[i]
             late += penalty[i]
-            if i > running and continuing < len(held):
+            if i > running and continuing < len(held) and self.versions[i] not in self.yanked:
                 benefit = current - self.base[i] - late
                 # Newest wins ties. New exposures have no overdue premium.
                 if best is None or benefit >= best[0]:
@@ -66,10 +68,10 @@ def upgrades(fleet, day, slots):
         return []
     weights = {a: urgency(row, day) for a, row in fleet.advisories.items()}
     options, choices = {}, {}
-    ranking = []
+    groups = {}
     for did, deployment in fleet.deployments.items():
         windows = deployment["windows"]
-        if day % 7 not in windows:
+        if not fleet.windowed(did, day):
             continue
         wait = min((w - day) % 7 or 7 for w in windows)
         for name, v in fleet.running[did].items():
@@ -88,36 +90,54 @@ def upgrades(fleet, day, slots):
                 benefit, target = choice
                 # Give scarce windows a modest premium over a month of risk.
                 priority = benefit * deployment["criticality"] * (wait + 30)
-                ranking.append((priority, did, name, target))
-    return [dict(deployment_id=did, package=name, version=v)
-            for _, did, name, v in nlargest(slots, ranking)]
+                slot = slot_id(did, name, target)
+                if slot not in groups:
+                    groups[slot] = [0, []]
+                group = groups[slot]
+                group[0] += priority
+                group[1].append(did)
+
+    # Each deployment/package contributes its best closure exactly once.
+    # Taking a group consumes one slot, regardless of the number of members.
+    chosen = nlargest(slots, groups, key=lambda s: (groups[s][0], s))
+    return [dict(deployment_id=did, ecosystem=name[0], package=name[1], version=v)
+            for owner, name, v in chosen for did in groups[owner, name, v][1]]
+
+
+def slot_id(did, name, v):
+    return (did if name[0] == "plain" else ""), name, v
 
 
 def validate_plan(fleet, day, slots, recorded):
     """Verify feasibility against the inventory as it stood at plan time."""
-    require(type(recorded) is list and len(recorded) <= slots)
-    used = set()
+    require(type(recorded) is list)
+    used, charged = set(), set()
     for row in recorded:
-        fields(row, ("deployment_id", "package", "version"))
-        did, name, target = row["deployment_id"], row["package"], row["version"]
-        require(all(type(s) is str for s in (did, name, target)))
+        fields(row, ("deployment_id", "ecosystem", "package", "version"))
+        did, name, target = row["deployment_id"], key(row), row["version"]
+        require(type(did) is str and name[0] in ECOSYSTEMS and type(name[1]) is str)
         require(did in fleet.running and name in fleet.running[did])
-        require(day % 7 in fleet.deployments[did]["windows"] and (did, name) not in used)
-        require(target in fleet.catalog[name].releases)
-        require(version(target) > version(fleet.running[did][name]))
+        require(fleet.windowed(did, day) and (did, name) not in used)
+        package = fleet.catalog[name]
+        order = check_version(name[0], target)
+        require(package.releases.get(order) == target and target not in package.yanked)
+        require(order > version(name[0], fleet.running[did][name]))
         used.add((did, name))
-    if len(used) == slots:
+        charged.add(slot_id(did, name, target))
+    require(len(charged) <= slots)
+    if len(charged) == slots:
         return
     checked = set()
     for did, running in fleet.running.items():
-        if day % 7 not in fleet.deployments[did]["windows"]:
+        if not fleet.windowed(did, day):
             continue
         for name, v in running.items():
             if (did, name) in used or (name, v) in checked:
                 continue
-            coverage = fleet.catalog[name].coverage
-            held = coverage[v]
+            package = fleet.catalog[name]
+            held = package.coverage[v]
             if held:
-                require(all(version(w) <= version(v) or held <= affected
-                            for w, affected in coverage.items()))
+                current = version(name[0], v)
+                require(all(w in package.yanked or version(name[0], w) <= current
+                            or held <= affected for w, affected in package.coverage.items()))
             checked.add((name, v))
