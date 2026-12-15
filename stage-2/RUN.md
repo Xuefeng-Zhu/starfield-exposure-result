@@ -24,6 +24,6 @@ To remove this instance and its data when finished, run `docker rm -f exposure-r
 
 ## Operations dashboard
 
-Open \`http://<bridge-IP>:8188/dashboard\` using the address above. Enter the ops token from your reset and choose **Open fleet**. The filter limits the list to the first 50 matching exposures. Summary counts always cover the whole fleet. **Refresh** keeps the current filter.
+Open `http://<bridge-IP>:8188/dashboard` using the address above. Enter the ops token from your reset and choose **Open fleet**. The filter limits the list to the first 50 matching exposures. Summary counts always cover the whole fleet. **Refresh** keeps the current filter.
 
-Import a stage-1 or stage-2 export with \`POST /_test/import\`. Stage-1 packages appear under \`plain\`. Retries of migrated operations return the original response shape, including prior refusals. New reads and new operations include ecosystem names.
+Import a stage-1 or stage-2 export with `POST /_test/import`. Stage-1 packages appear under `plain`. Retries of migrated operations return the original response shape, including prior refusals. New reads and new operations include ecosystem names.
