@@ -138,17 +138,34 @@ CREATE TABLE IF NOT EXISTS tokens(token TEXT PRIMARY KEY, caller TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS token_history(token TEXT PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS teams(team_id TEXT PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS deployments(deployment_id TEXT PRIMARY KEY, team_id TEXT NOT NULL, criticality INTEGER NOT NULL, windows TEXT NOT NULL, last_scan_day INTEGER, packages TEXT NOT NULL);
-CREATE TABLE IF NOT EXISTS changes(deployment_id TEXT NOT NULL, day INTEGER NOT NULL, criticality INTEGER, windows TEXT);
+CREATE TABLE IF NOT EXISTS changes(deployment_id TEXT NOT NULL, day INTEGER NOT NULL, criticality INTEGER, windows TEXT, rseq INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS releases(eco TEXT NOT NULL, pkg TEXT NOT NULL, version TEXT NOT NULL, day INTEGER NOT NULL, requires TEXT NOT NULL DEFAULT '[]', PRIMARY KEY(eco,pkg,version));
-CREATE TABLE IF NOT EXISTS scan_history(deployment_id TEXT NOT NULL, day INTEGER NOT NULL, seq INTEGER NOT NULL, packages TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS scan_history(deployment_id TEXT NOT NULL, day INTEGER NOT NULL, seq INTEGER NOT NULL, packages TEXT NOT NULL, rseq INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS adv_revisions(advisory_id TEXT NOT NULL, day INTEGER NOT NULL, rseq INTEGER NOT NULL, ranges TEXT NOT NULL, severity INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS adv_withdrawals(advisory_id TEXT NOT NULL, day INTEGER NOT NULL, rseq INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS acceptances(deployment_id TEXT NOT NULL, advisory_id TEXT NOT NULL, frm INTEGER NOT NULL, until INTEGER NOT NULL, rseq INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS req_log(rseq INTEGER PRIMARY KEY, day INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS yanks(eco TEXT NOT NULL, pkg TEXT NOT NULL, version TEXT NOT NULL, day INTEGER NOT NULL, PRIMARY KEY(eco,pkg,version));
 CREATE TABLE IF NOT EXISTS freezes(deployment_id TEXT NOT NULL, frm INTEGER NOT NULL, until INTEGER NOT NULL, day INTEGER NOT NULL);
-CREATE TABLE IF NOT EXISTS advisories(advisory_id TEXT PRIMARY KEY, eco TEXT NOT NULL, pkg TEXT NOT NULL, ranges TEXT NOT NULL, severity INTEGER NOT NULL, likelihood INTEGER NOT NULL, published_day INTEGER NOT NULL, exploited_day INTEGER);
+CREATE TABLE IF NOT EXISTS advisories(advisory_id TEXT PRIMARY KEY, eco TEXT NOT NULL, pkg TEXT NOT NULL, ranges TEXT NOT NULL, severity INTEGER NOT NULL, likelihood INTEGER NOT NULL, published_day INTEGER NOT NULL, exploited_day INTEGER, amended_day INTEGER, withdrawn_day INTEGER, exploited_rseq INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS exposures(deployment_id TEXT NOT NULL, advisory_id TEXT NOT NULL, eco TEXT NOT NULL, pkg TEXT NOT NULL, version TEXT NOT NULL, opened_day INTEGER NOT NULL, fix_by INTEGER NOT NULL, PRIMARY KEY(deployment_id,advisory_id));
 CREATE TABLE IF NOT EXISTS plans(day INTEGER PRIMARY KEY, slots INTEGER NOT NULL, upgrades TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS idem(caller TEXT NOT NULL, key TEXT NOT NULL, path TEXT NOT NULL, body TEXT NOT NULL, status INTEGER NOT NULL, resp TEXT NOT NULL, PRIMARY KEY(caller,key));
 """)
     return c
+_CACHE={"epoch":0,"key":None,"data":None}
+_CUR={"rseq":0}
+def bump_cache_epoch():
+    _CACHE["epoch"]+=1; _CACHE["key"]=None; _CACHE["data"]=None
+def alloc_rseq(c):
+    r=c.execute("SELECT v FROM meta WHERE k='req_counter'").fetchone()
+    n=int(r["v"])+1 if r else 1
+    if r: c.execute("UPDATE meta SET v=? WHERE k='req_counter'",(str(n),))
+    else: c.execute("INSERT INTO meta(k,v) VALUES('req_counter',?)",(str(n),))
+    return n
+def cur_rseq(c):
+    r=c.execute("SELECT v FROM meta WHERE k='req_counter'").fetchone()
+    return int(r["v"]) if r else 0
 DB=connect()
 
 def get_maxday(c):
@@ -166,13 +183,17 @@ def fix_by(opened,sev):
     return opened + (7 if sev>=90 else 30 if sev>=70 else 90 if sev>=40 else 180)
 
 def dep_obj(c,row):
-    pkgs=[]
-    for e in json.loads(row["packages"]):
-        e=dict(e); e.setdefault("ecosystem","plain")
-        pkgs.append({"ecosystem":e["ecosystem"],"package":e["package"],"version":e["version"]})
-    pkgs.sort(key=lambda x:(x["ecosystem"],x["package"]))
-    return {"deployment_id":row["deployment_id"],"team_id":row["team_id"],"criticality":row["criticality"],
-            "windows":json.loads(row["windows"]),"packages":pkgs,"last_scan_day":row["last_scan_day"]}
+    did=row["deployment_id"]
+    s=c.execute("SELECT * FROM scan_history WHERE deployment_id=? ORDER BY day DESC,seq DESC,rseq DESC LIMIT 1",(did,)).fetchone()
+    if s:
+        pkgs=[{"ecosystem":e.get("ecosystem","plain"),"package":e["package"],"version":e["version"]} for e in json.loads(s["packages"])]
+        pkgs.sort(key=lambda x:(x["ecosystem"],x["package"]))
+        mx=c.execute("SELECT MAX(day) m FROM scan_history WHERE deployment_id=?",(did,)).fetchone()["m"]
+        lsd=mx
+    else:
+        pkgs=[]; lsd=None
+    return {"deployment_id":did,"team_id":row["team_id"],"criticality":row["criticality"],
+            "windows":json.loads(row["windows"]),"packages":pkgs,"last_scan_day":lsd}
 
 def find_release(c,eco,pkg,ver):
     o=vorder(eco,ver)
@@ -209,63 +230,132 @@ def get_floor(c):
 def init_settings(c):
     r=c.execute("SELECT v FROM meta WHERE k='init_settings'").fetchone()
     return json.loads(r["v"]) if r else {}
-def settings_at(c,dep_id,d):
+def settings_changes(c,dep_id,d,cutoff=None):
     init=init_settings(c).get(dep_id)
     dep=c.execute("SELECT * FROM deployments WHERE deployment_id=?",(dep_id,)).fetchone()
-    if init is None:
-        crit,win=dep["criticality"],json.loads(dep["windows"])
-    else:
-        crit,win=init[0],list(init[1])
-    for ch in c.execute("SELECT * FROM changes WHERE deployment_id=? AND day<=? ORDER BY day,seq_rowid" if False else "SELECT rowid,* FROM changes WHERE deployment_id=? AND day<=? ORDER BY day,rowid",(dep_id,d)).fetchall():
+    if init is None: crit,win=dep["criticality"],json.loads(dep["windows"])
+    else: crit,win=init[0],list(init[1])
+    q="SELECT rowid,* FROM changes WHERE deployment_id=? AND day<=?"
+    args=[dep_id,d]
+    if cutoff is not None: q+=" AND rseq<?"; args.append(cutoff)
+    q+=" ORDER BY day,rowid"
+    for ch in c.execute(q,tuple(args)).fetchall():
         if ch["criticality"] is not None: crit=ch["criticality"]
         if ch["windows"] is not None: win=json.loads(ch["windows"])
     return crit,win
+def settings_at(c,dep_id,d,cutoff=None):
+    return settings_changes(c,dep_id,d,cutoff)
 def running_at(c,dep_id,d):
-    r=c.execute("SELECT * FROM scan_history WHERE deployment_id=? AND day<=? ORDER BY day DESC,seq DESC LIMIT 1",(dep_id,d)).fetchone()
+    r=c.execute("SELECT * FROM scan_history WHERE deployment_id=? AND day<=? ORDER BY day DESC,rseq DESC LIMIT 1",(dep_id,d)).fetchone()
     if not r: return {},None
     return {(e.get("ecosystem","plain"),e["package"]):e["version"] for e in json.loads(r["packages"])}, r["day"]
+def replay_records(c,cutoff=None):
+    cache_key=(_CACHE["epoch"],cur_rseq(c),cutoff)
+    if _CACHE["key"]==cache_key and _CACHE["data"] is not None: return _CACHE["data"]
+    advs={r["advisory_id"]:r for r in c.execute("SELECT * FROM advisories").fetchall()}
+    by_key={}
+    for a in advs.values(): by_key.setdefault((a["eco"],a["pkg"]),[]).append(a["advisory_id"])
+    revs={}
+    for r in c.execute("SELECT * FROM adv_revisions ORDER BY day,rseq").fetchall():
+        if cutoff is not None and r["rseq"]>=cutoff: continue
+        revs.setdefault(r["advisory_id"],[]).append((r["day"],r["rseq"],json.loads(r["ranges"]),r["severity"]))
+    gone={}
+    for r in c.execute("SELECT * FROM adv_withdrawals ORDER BY day,rseq").fetchall():
+        if cutoff is not None and r["rseq"]>=cutoff: continue
+        gone[r["advisory_id"]]=(r["day"],r["rseq"])
+    def covering(aid,at):
+        if aid in gone and gone[aid]<=at: return None
+        lst=[x for x in revs.get(aid,[]) if (x[0],x[1])<=at]
+        return lst[-1][2:] if lst else None
+    scans_by_dep={}
+    ever={}
+    for s in c.execute("SELECT * FROM scan_history ORDER BY day,rseq").fetchall():
+        if cutoff is not None and s["rseq"]>=cutoff: continue
+        scans_by_dep.setdefault(s["deployment_id"],[]).append(s)
+        pkgs={(e.get("ecosystem","plain"),e["package"]):e["version"] for e in json.loads(s["packages"])}
+        ever.setdefault(s["deployment_id"],set()).update(pkgs.keys())
+    result={}
+    for dep_id,scans in scans_by_dep.items():
+        moments=[(s["day"],s["rseq"],"scan",s) for s in scans]
+        for k in ever.get(dep_id,()):
+            for aid in by_key.get(k,()):
+                for (rd,rs,ranges,sev) in revs.get(aid,[]): moments.append((rd,rs,"adv",aid))
+                if aid in gone: moments.append((gone[aid][0],gone[aid][1],"adv",aid))
+        moments.sort(key=lambda m:(m[0],m[1]))
+        live_running={}; held={}; made=[]; via={}
+        for day,seq,kind,obj in moments:
+            if kind=="scan":
+                live_running={(e.get("ecosystem","plain"),e["package"]):e["version"] for e in json.loads(obj["packages"])}
+                via=via_map(c,live_running)
+                check=set()
+                for k in live_running: check.update(by_key.get(k,()))
+                check|=set(held.keys())
+            else:
+                check={obj}
+            for aid in sorted(check):
+                a=advs.get(aid)
+                if a is None: continue
+                k=(a["eco"],a["pkg"]); v=live_running.get(k); then=covering(aid,(day,seq))
+                rec=held.get(aid)
+                if v is None or then is None or not any(in_range(v,rng,k[0]) for rng in then[0]):
+                    if rec is not None: rec["closed"]=day; del held[aid]
+                    continue
+                if rec is None:
+                    rec={"advisory_id":aid,"eco":k[0],"pkg":k[1],"opened_day":day,"closed":None,"changes":[]}
+                    held[aid]=rec; made.append(rec)
+                change=[day,v,via.get(k,[])]
+                if rec["changes"] and rec["changes"][-1][0]==day: rec["changes"].pop()
+                if not rec["changes"] or rec["changes"][-1][1:]!=change[1:]: rec["changes"].append(change)
+        result[dep_id]=made
+    _CACHE["key"]=cache_key; _CACHE["data"]=result
+    return result
+
+def severity_on(c,aid,d,cutoff=None):
+    best=None
+    for r in c.execute("SELECT * FROM adv_revisions WHERE advisory_id=? AND day<=? ORDER BY day,rseq",(aid,d)).fetchall():
+        if cutoff is not None and r["rseq"]>=cutoff: continue
+        best=r["severity"]
+    if best is None:
+        a=c.execute("SELECT severity FROM advisories WHERE advisory_id=?",(aid,)).fetchone()
+        return a["severity"] if a else 0
+    return best
+
+def accepted_until(c,dep_id,aid,d,cutoff=None):
+    best=None
+    q="SELECT MAX(until) m FROM acceptances WHERE deployment_id=? AND advisory_id=? AND frm<=? AND until>=?"
+    args=[dep_id,aid,d,d]
+    if cutoff is not None: q+=" AND rseq<?"; args.append(cutoff)
+    r=c.execute(q,tuple(args)).fetchone()
+    return r["m"] if r and r["m"] is not None else None
+
+def rows_at(c,d,cutoff=None):
+    records=replay_records(c,cutoff)
+    out=[]
+    for dep_id in sorted(records.keys()):
+        for rec in records[dep_id]:
+            if rec["opened_day"]<=d and (rec["closed"] is None or rec["closed"]>d):
+                changes=[ch for ch in rec["changes"] if ch[0]<=d]
+                if not changes: continue
+                _,v,via=changes[-1]
+                adv=c.execute("SELECT * FROM advisories WHERE advisory_id=?",(rec["advisory_id"],)).fetchone()
+                sev=severity_on(c,rec["advisory_id"],d,cutoff)
+                due=fix_by(rec["opened_day"],sev)
+                until=accepted_until(c,dep_id,rec["advisory_id"],d,cutoff)
+                expl=False
+                if adv["exploited_day"] is not None and adv["exploited_day"]<=d:
+                    expl=True
+                    if cutoff is not None and adv["exploited_rseq"]>=cutoff: expl=False
+                out.append({"deployment_id":dep_id,"advisory_id":rec["advisory_id"],"ecosystem":rec["eco"],"package":rec["pkg"],"version":v,"via":via,"opened_day":rec["opened_day"],"fix_by":due,"exploited":expl,"overdue":(d>due and until is None),"accepted_until":until,"_severity":sev})
+    out.sort(key=lambda r:(r["deployment_id"],r["advisory_id"]))
+    return out
+
 def exposures_at(c,d):
-    # replay advisories published<=d and scans<=d in day order (advisories first within day)
-    advs=[a for a in c.execute("SELECT * FROM advisories ORDER BY published_day,advisory_id").fetchall() if a["published_day"]<=d]
-    adv_by={a["advisory_id"]:a for a in advs}
-    scans=c.execute("SELECT * FROM scan_history WHERE day<=? ORDER BY day,deployment_id,seq",(d,)).fetchall()
-    open_exp={}  # (dep,adv)->dict
-    active_advs=[]
-    def apply_scan(dep_id,pkgs,day):
-        holding={}
-        for a in active_advs:
-            k=(a["eco"],a["pkg"])
-            if k in pkgs and any(in_range(pkgs[k],r,a["eco"]) for r in json.loads(a["ranges"])):
-                holding[a["advisory_id"]]=(a,pkgs[k])
-        for key in [k for k in open_exp if k[0]==dep_id and k[1] not in holding]: del open_exp[key]
-        for aid,(a,ver) in holding.items():
-            k=(dep_id,aid)
-            if k in open_exp: open_exp[k]["version"]=ver
-            else: open_exp[k]={"deployment_id":dep_id,"advisory_id":aid,"eco":a["eco"],"pkg":a["pkg"],"version":ver,"opened_day":day,"fix_by":fix_by(day,a["severity"])}
-    def apply_adv(a):
-        k=(a["eco"],a["pkg"])
-        # need current running per dep at this point: track via scans applied so far - maintain dict
-        for dep_id,pkgs in running_now.items():
-            if k in pkgs and any(in_range(pkgs[k],r,a["eco"]) for r in json.loads(a["ranges"])):
-                key=(dep_id,a["advisory_id"])
-                if key not in open_exp:
-                    open_exp[key]={"deployment_id":dep_id,"advisory_id":a["advisory_id"],"eco":a["eco"],"pkg":a["pkg"],"version":pkgs[k],"opened_day":a["published_day"],"fix_by":fix_by(a["published_day"],a["severity"])}
-    running_now={}
-    events=[]
-    for a in advs: events.append((a["published_day"],0,a["advisory_id"],a))
-    for s in scans: events.append((s["day"],1,s["deployment_id"],s))
-    events.sort(key=lambda x:(x[0],x[1],x[2]))
-    for day,kind,_,obj in events:
-        if kind==0: active_advs.append(obj); apply_adv(obj)
-        else:
-            pkgs={(e.get("ecosystem","plain"),e["package"]):e["version"] for e in json.loads(obj["packages"])}
-            running_now[obj["deployment_id"]]=pkgs
-            apply_scan(obj["deployment_id"],pkgs,day)
-    return sorted(open_exp.values(),key=lambda e:(e["deployment_id"],e["advisory_id"])),adv_by,running_now
+    advs={r["advisory_id"]:r for r in c.execute("SELECT * FROM advisories WHERE advisory_id=? AND published_day<=?",(None,d)).fetchall()}
+    return rows_at(c,d),advs,{}
 
 def adv_obj(r):
     if r is None: return None
-    return {"advisory_id":r["advisory_id"],"ecosystem":r["eco"] if "eco" in r.keys() else "plain","package":r["pkg"],"ranges":json.loads(r["ranges"]),"severity":r["severity"],"likelihood":r["likelihood"],"published_day":r["published_day"],"exploited_day":r["exploited_day"]}
+    return {"advisory_id":r["advisory_id"],"ecosystem":r["eco"] if "eco" in r.keys() else "plain","package":r["pkg"],"ranges":json.loads(r["ranges"]),"severity":r["severity"],"likelihood":r["likelihood"],"published_day":r["published_day"],"exploited_day":r["exploited_day"],"amended_day":r["amended_day"] if "amended_day" in r.keys() else None,"withdrawn_day":r["withdrawn_day"] if "withdrawn_day" in r.keys() else None}
 
 def recompute_exposures(c, deployment_id, day):
     dep=c.execute("SELECT * FROM deployments WHERE deployment_id=?",(deployment_id,)).fetchone()
@@ -366,7 +456,7 @@ def h_reset(c, body):
         dep_ids.append(d["deployment_id"])
     if len(set(dep_ids))!=len(dep_ids): E422()
     # wipe in same transaction (caller wraps)
-    for tbl in ["tokens","token_history","teams","deployments","changes","releases","yanks","freezes","advisories","exposures","plans","idem","scan_history"]:
+    for tbl in ["tokens","token_history","teams","deployments","changes","releases","yanks","freezes","advisories","exposures","plans","idem","scan_history","adv_revisions","adv_withdrawals","acceptances","req_log"]:
         c.execute(f"DELETE FROM {tbl}")
     c.execute("DELETE FROM meta")
     c.execute("INSERT INTO meta(k,v) VALUES('max_day','0')")
@@ -384,6 +474,8 @@ def h_reset(c, body):
         c.execute("INSERT INTO deployments(deployment_id,team_id,criticality,windows,last_scan_day,packages) VALUES(?,?,?,?,NULL,'[]')",(d["deployment_id"],d["team_id"],d["criticality"],json.dumps(list(d["windows"]))))
     c.execute("UPDATE meta SET v=? WHERE k='init_crit'",(json.dumps(init),))
     c.execute("INSERT INTO meta(k,v) VALUES('floor_day','0')")
+    c.execute("INSERT INTO meta(k,v) VALUES('req_counter','0')")
+    bump_cache_epoch()
     c.execute("INSERT INTO meta(k,v) VALUES('init_settings',?)",(json.dumps({d["deployment_id"]:[d["criticality"],list(d["windows"])] for d in deps}),))
     return 204,None
 
@@ -405,20 +497,25 @@ def export_state(c):
     st["scan_history"]=[dict(r) for r in c.execute("SELECT * FROM scan_history ORDER BY deployment_id,day,seq").fetchall()]
     st["floor_day"]=get_floor(c)
     st["init_settings"]=init_settings(c)
+    st["adv_revisions"]=[dict(r) for r in c.execute("SELECT * FROM adv_revisions ORDER BY advisory_id,day,rseq").fetchall()]
+    st["adv_withdrawals"]=[dict(r) for r in c.execute("SELECT * FROM adv_withdrawals ORDER BY advisory_id,day,rseq").fetchall()]
+    st["acceptances"]=[dict(r) for r in c.execute("SELECT * FROM acceptances ORDER BY deployment_id,advisory_id,frm").fetchall()]
+    st["req_log"]=[dict(r) for r in c.execute("SELECT * FROM req_log ORDER BY rseq").fetchall()]
     r=c.execute("SELECT v FROM meta WHERE k='init_crit'").fetchone()
     st["init_crit"]=json.loads(r["v"]) if r else {}
     return st
 
 def h_import(c, body):
     if not isinstance(body,dict) or set(body.keys())!={"format","state","checksum"}: E422()
-    if body["format"] not in ("exposure-stage1-v1","exposure-stage2-v1","exposure-stage3-v1"): E422()
+    if body["format"] not in ("exposure-stage1-v1","exposure-stage2-v1","exposure-stage3-v1","exposure-stage4-v1"): E422()
     st=body["state"]
     if not isinstance(st,dict): E422()
     canon=json.dumps(st,sort_keys=True,separators=(',',':'))
     if hashlib.sha256(canon.encode()).hexdigest()!=body["checksum"]: E422("checksum")
     v1 = body["format"]=="exposure-stage1-v1"
-    v3 = body["format"]=="exposure-stage3-v1"
-    need=["max_day","tokens","token_history","teams","deployments","changes","releases","advisories","exposures","plans","idem","init_crit"] + ([] if v1 else ["yanks","freezes"]) + (["scan_history","floor_day","init_settings"] if v3 else [])
+    v3 = body["format"] in ("exposure-stage3-v1","exposure-stage4-v1")
+    v4 = body["format"]=="exposure-stage4-v1"
+    need=["max_day","tokens","token_history","teams","deployments","changes","releases","advisories","exposures","plans","idem","init_crit"] + ([] if v1 else ["yanks","freezes"]) + (["scan_history","floor_day","init_settings"] if v3 else []) + (["adv_revisions","adv_withdrawals","acceptances","req_log"] if v4 else [])
     if set(st.keys())!=set(need): E422()
     if not is_int(st["max_day"]) or st["max_day"]<0: E422()
     for k in need[1:]:
@@ -432,7 +529,7 @@ def h_import(c, body):
                 e=dict(e); e.setdefault("ecosystem","plain"); out.append(e)
             out.sort(key=lambda x:(x.get("ecosystem","plain"),x["package"]))
             return json.dumps(out)
-        for tbl in ["tokens","token_history","teams","deployments","changes","releases","yanks","freezes","advisories","exposures","plans","idem","scan_history"]:
+        for tbl in ["tokens","token_history","teams","deployments","changes","releases","yanks","freezes","advisories","exposures","plans","idem","scan_history","adv_revisions","adv_withdrawals","acceptances","req_log"]:
             c.execute(f"DELETE FROM {tbl}")
         c.execute("DELETE FROM meta")
         c.execute("INSERT INTO meta(k,v) VALUES('max_day',?)",(str(st["max_day"]),))
@@ -441,13 +538,13 @@ def h_import(c, body):
         for tk in st["token_history"]: c.execute("INSERT INTO token_history(token) VALUES(?)",(tk,))
         for tk in st["teams"]: c.execute("INSERT INTO teams(team_id) VALUES(?)",(tk,))
         for r in st["deployments"]: c.execute("INSERT INTO deployments VALUES(?,?,?,?,?,?)",(r["deployment_id"],r["team_id"],r["criticality"],r["windows"],r["last_scan_day"],norm_pkgs(r["packages"])))
-        for r in st["changes"]: c.execute("INSERT INTO changes(deployment_id,day,criticality,windows) VALUES(?,?,?,?)",(r["deployment_id"],r["day"],r["criticality"],r["windows"]))
+        for r in st["changes"]: c.execute("INSERT INTO changes(deployment_id,day,criticality,windows,rseq) VALUES(?,?,?,?,?)",(r["deployment_id"],r["day"],r["criticality"],r["windows"],r.get("rseq",0)))
         for r in st["releases"]:
             eco=r.get("eco","plain"); c.execute("INSERT INTO releases VALUES(?,?,?,?,?)",(eco,r["pkg"],r["version"],r["day"],json.dumps(r.get("requires",[]))))
         for r in st.get("yanks",[]): c.execute("INSERT INTO yanks VALUES(?,?,?,?)",(r["eco"],r["pkg"],r["version"],r["day"]))
         for r in st.get("freezes",[]): c.execute("INSERT INTO freezes VALUES(?,?,?,?)",(r["deployment_id"],r["frm"],r["until"],r["day"]))
         for r in st["advisories"]:
-            eco=r.get("eco","plain"); c.execute("INSERT INTO advisories VALUES(?,?,?,?,?,?,?,?)",(r["advisory_id"],eco,r["pkg"],r["ranges"],r["severity"],r["likelihood"],r["published_day"],r["exploited_day"]))
+            eco=r.get("eco","plain"); c.execute("INSERT INTO advisories(advisory_id,eco,pkg,ranges,severity,likelihood,published_day,exploited_day,amended_day,withdrawn_day,exploited_rseq) VALUES(?,?,?,?,?,?,?,?,?,?,?)",(r["advisory_id"],eco,r["pkg"],r["ranges"],r["severity"],r["likelihood"],r["published_day"],r["exploited_day"],r.get("amended_day"),r.get("withdrawn_day"),r.get("exploited_rseq",0)))
         adv_eco={r["advisory_id"]:r.get("eco","plain") for r in st["advisories"]}
         for r in st["exposures"]:
             eco=r.get("eco",adv_eco.get(r["advisory_id"],"plain")); c.execute("INSERT INTO exposures VALUES(?,?,?,?,?,?,?)",(r["deployment_id"],r["advisory_id"],eco,r["pkg"],r["version"],r["opened_day"],r["fix_by"]))
@@ -459,7 +556,7 @@ def h_import(c, body):
         if v3:
             c.execute("INSERT INTO meta(k,v) VALUES('floor_day',?)",(str(st["floor_day"]),))
             c.execute("INSERT INTO meta(k,v) VALUES('init_settings',?)",(json.dumps(st["init_settings"]),))
-            for r in st["scan_history"]: c.execute("INSERT INTO scan_history VALUES(?,?,?,?)",(r["deployment_id"],r["day"],r["seq"],r["packages"]))
+            for r in st["scan_history"]: c.execute("INSERT INTO scan_history(deployment_id,day,seq,packages,rseq) VALUES(?,?,?,?,?)",(r["deployment_id"],r["day"],r["seq"],r["packages"],r.get("rseq",0)))
         else:
             floor=st["max_day"]
             c.execute("INSERT INTO meta(k,v) VALUES('floor_day',?)",(str(floor),))
@@ -471,6 +568,19 @@ def h_import(c, body):
                 # synthesized settings change at floor so settings_at(floor) = imported current
                 c.execute("INSERT INTO changes(deployment_id,day,criticality,windows) VALUES(?,?,?,?)",(r["deployment_id"],floor,r["criticality"],r["windows"]))
             c.execute("INSERT INTO meta(k,v) VALUES('init_settings',?)",(json.dumps(inits),))
+        # revisions for all imports
+        if v4:
+            for r in st["adv_revisions"]: c.execute("INSERT INTO adv_revisions VALUES(?,?,?,?,?)",(r["advisory_id"],r["day"],r["rseq"],r["ranges"],r["severity"]))
+            for r in st["adv_withdrawals"]: c.execute("INSERT INTO adv_withdrawals VALUES(?,?,?)",(r["advisory_id"],r["day"],r["rseq"]))
+            for r in st["acceptances"]: c.execute("INSERT INTO acceptances VALUES(?,?,?,?,?)",(r["deployment_id"],r["advisory_id"],r["frm"],r["until"],r["rseq"]))
+            for r in st["req_log"]: c.execute("INSERT INTO req_log VALUES(?,?)",(r["rseq"],r["day"]))
+            mx=max([r["rseq"] for r in st["req_log"]],default=cur_rseq(c))
+            c.execute("INSERT INTO meta(k,v) VALUES('req_counter',?)",(str(mx),))
+        else:
+            for r in st["advisories"]:
+                c.execute("INSERT INTO adv_revisions VALUES(?,?,?,?,?)",(r["advisory_id"],r["published_day"],0,r["ranges"],r["severity"]))
+            c.execute("INSERT INTO meta(k,v) VALUES('req_counter','0')")
+        bump_cache_epoch()
     except Err: raise
     except Exception as e:
         raise Err(422,"validation_failed",str(e))
@@ -488,7 +598,7 @@ def with_idem(c, caller, key, path, raw_body_bytes, fn):
         if row["path"]!=path or row["body"]!=canon: E409("idempotency_key_reuse")
         resp=json.loads(row["resp"]) if row["resp"] else None
         return row["status"], resp, True
-    # run; capture Err response to store (but validation 422 from body parsing happen before? caller already validated body shape before calling? Order: body validated inside fn before replay? Spec order body before repeated key, but replay check above precedes fn body validation. To respect order, handlers do body validation first in a pre-step. Our dispatch validates before with_idem where feasible.)
+    _CUR["rseq"]=alloc_rseq(c)
     try:
         status,obj = fn()
     except Err as e:
@@ -497,6 +607,9 @@ def with_idem(c, caller, key, path, raw_body_bytes, fn):
         c.execute("INSERT INTO idem(caller,key,path,body,status,resp) VALUES(?,?,?,?,?,?)",(caller,key,path,canon,e.status,json.dumps(resp_obj)))
         raise
     resp_text=json.dumps(obj) if obj is not None else ""
+    try: _sday=json.loads(body_text).get("day")
+    except Exception: _sday=None
+    if is_int(_sday) and status<300: c.execute("INSERT OR IGNORE INTO req_log(rseq,day) VALUES(?,?)",(_CUR["rseq"],_sday))
     c.execute("INSERT INTO idem(caller,key,path,body,status,resp) VALUES(?,?,?,?,?,?)",(caller,key,path,canon,status,resp_text))
     return status,obj,False
 
@@ -504,6 +617,19 @@ def store_idem_error(c,caller,key,path,raw,e):
     pass
 
 # Main dispatch returns (status,obj)
+def parse_known(c,query,as_of):
+    if "known" not in query: return None
+    if as_of is None: E422("known without as_of")
+    rawv=query["known"][0]
+    if not re.fullmatch(r"[0-9]+",rawv): E422("known")
+    k=int(rawv)
+    if k<as_of or k>get_maxday(c) or k<get_floor(c): E422("known out of range")
+    r=c.execute("SELECT MIN(rseq) m FROM req_log WHERE day>?",(k,)).fetchone()
+    return r["m"] if r and r["m"] is not None else None
+
+def pub_row(r):
+    return {"deployment_id":r["deployment_id"],"advisory_id":r["advisory_id"],"ecosystem":r["ecosystem"],"package":r["package"],"version":r["version"],"via":r["via"],"opened_day":r["opened_day"],"fix_by":r["fix_by"],"exploited":r["exploited"],"overdue":r["overdue"],"accepted_until":r["accepted_until"]}
+
 def parse_asof(c,query):
     rawv=query["as_of"][0]
     if not re.fullmatch(r"[0-9]+",rawv): E422("as_of")
@@ -524,7 +650,7 @@ def handle(method, path, query, headers, raw):
         if method=="GET" and path=="/_test/export":
             st=export_state(c)
             canon=json.dumps(st,sort_keys=True,separators=(',',':'))
-            return 200,{"format":"exposure-stage3-v1","state":st,"checksum":hashlib.sha256(canon.encode()).hexdigest()}
+            return 200,{"format":"exposure-stage4-v1","state":st,"checksum":hashlib.sha256(canon.encode()).hexdigest()}
         if method=="POST" and path=="/_test/import":
             body=parse_json(raw)
             return h_import(c,body)
@@ -681,7 +807,8 @@ def handle(method, path, query, headers, raw):
         def fn():
             stale_check(c,body["day"])
             if c.execute("SELECT 1 FROM advisories WHERE advisory_id=?",(body["advisory_id"],)).fetchone(): E409("already_exists")
-            c.execute("INSERT INTO advisories VALUES(?,?,?,?,?,?,?,NULL)",(body["advisory_id"],eco,body["package"],json.dumps(body["ranges"]),body["severity"],body["likelihood"],body["day"]))
+            c.execute("INSERT INTO advisories(advisory_id,eco,pkg,ranges,severity,likelihood,published_day,exploited_day) VALUES(?,?,?,?,?,?,?,NULL)",(body["advisory_id"],eco,body["package"],json.dumps(body["ranges"]),body["severity"],body["likelihood"],body["day"]))
+            c.execute("INSERT INTO adv_revisions VALUES(?,?,?,?,?)",(body["advisory_id"],body["day"],_CUR["rseq"],json.dumps(body["ranges"]),body["severity"]))
             row=c.execute("SELECT * FROM advisories WHERE advisory_id=?",(body["advisory_id"],)).fetchone()
             recompute_for_new_advisory(c,row,body["day"])
             set_maxday(c,body["day"])
@@ -698,15 +825,84 @@ def handle(method, path, query, headers, raw):
         if kind!="feed": E403()
         row=c.execute("SELECT * FROM advisories WHERE advisory_id=?",(parts[1],)).fetchone()
         if not row: E404()
+        body=body_json(); check_obj(body,{"day","since"},{"day"}); check_day(body)
+        if "since" in body and (not is_int(body["since"]) or body["since"]<0 or body["since"]>body["day"]): E422("since")
+        key=idem_key()
+        def fn():
+            stale_check(c,body["day"])
+            r=c.execute("SELECT * FROM advisories WHERE advisory_id=?",(parts[1],)).fetchone()
+            if r["withdrawn_day"] is not None: E409("withdrawn")
+            if r["exploited_day"] is not None: E409("already_exploited")
+            since=body.get("since",body["day"])
+            if since<r["published_day"]: E409("before_publication")
+            c.execute("UPDATE advisories SET exploited_day=?,exploited_rseq=? WHERE advisory_id=?",(since,_CUR["rseq"],parts[1]))
+            set_maxday(c,body["day"])
+            r=c.execute("SELECT * FROM advisories WHERE advisory_id=?",(parts[1],)).fetchone()
+            return 200,{"advisory":adv_obj(r)}
+        s,o,_=with_idem(c,caller,key,path,raw,fn); return s,o
+
+    if method=="POST" and len(parts)==3 and parts[0]=="advisories" and parts[2]=="amendments":
+        if kind!="feed": E403()
+        row=c.execute("SELECT * FROM advisories WHERE advisory_id=?",(parts[1],)).fetchone()
+        if not row: E404()
+        body=body_json(); check_obj(body,{"day","ranges","severity"},{"day"})
+        if "ranges" not in body and "severity" not in body: E422()
+        eco=row["eco"]
+        if "ranges" in body:
+            if not isinstance(body["ranges"],list) or not (1<=len(body["ranges"])<=10): E422()
+            for r in body["ranges"]:
+                if not isinstance(r,dict) or set(r.keys())!={"introduced","fixed"}: E422()
+                for f in ("introduced","fixed"):
+                    if r[f] is not None and not valid_version(r[f],eco): E422()
+                if r["introduced"] is not None and r["fixed"] is not None and not (vorder(eco,r["introduced"])<vorder(eco,r["fixed"])): E422()
+        if "severity" in body and (not is_int(body["severity"]) or not (0<=body["severity"]<=100)): E422()
+        check_day(body); key=idem_key()
+        def fn():
+            stale_check(c,body["day"])
+            r=c.execute("SELECT * FROM advisories WHERE advisory_id=?",(parts[1],)).fetchone()
+            if r["withdrawn_day"] is not None: E409("withdrawn")
+            new_ranges=body["ranges"] if "ranges" in body else json.loads(r["ranges"])
+            new_sev=body["severity"] if "severity" in body else r["severity"]
+            c.execute("UPDATE advisories SET ranges=?,severity=?,amended_day=? WHERE advisory_id=?",(json.dumps(new_ranges),new_sev,body["day"],parts[1]))
+            c.execute("INSERT INTO adv_revisions VALUES(?,?,?,?,?)",(parts[1],body["day"],_CUR["rseq"],json.dumps(new_ranges),new_sev))
+            set_maxday(c,body["day"])
+            r=c.execute("SELECT * FROM advisories WHERE advisory_id=?",(parts[1],)).fetchone()
+            return 200,{"advisory":adv_obj(r)}
+        s,o,_=with_idem(c,caller,key,path,raw,fn); return s,o
+
+    if method=="POST" and len(parts)==3 and parts[0]=="advisories" and parts[2]=="withdrawal":
+        if kind!="feed": E403()
+        row=c.execute("SELECT * FROM advisories WHERE advisory_id=?",(parts[1],)).fetchone()
+        if not row: E404()
         body=body_json(); check_obj(body,{"day"},{"day"}); check_day(body); key=idem_key()
         def fn():
             stale_check(c,body["day"])
             r=c.execute("SELECT * FROM advisories WHERE advisory_id=?",(parts[1],)).fetchone()
-            if r["exploited_day"] is not None: E409("already_exploited")
-            c.execute("UPDATE advisories SET exploited_day=? WHERE advisory_id=?",(body["day"],parts[1]))
+            if r["withdrawn_day"] is not None: E409("withdrawn")
+            c.execute("UPDATE advisories SET withdrawn_day=? WHERE advisory_id=?",(body["day"],parts[1]))
+            c.execute("INSERT INTO adv_withdrawals VALUES(?,?,?)",(parts[1],body["day"],_CUR["rseq"]))
             set_maxday(c,body["day"])
             r=c.execute("SELECT * FROM advisories WHERE advisory_id=?",(parts[1],)).fetchone()
             return 200,{"advisory":adv_obj(r)}
+        s,o,_=with_idem(c,caller,key,path,raw,fn); return s,o
+
+    if method=="POST" and path=="/acceptances":
+        if kind not in ("team","ops"): E403()
+        body=body_json(); check_obj(body,{"deployment_id","advisory_id","until","day"},{"deployment_id","advisory_id","until","day"})
+        if not valid_id(body["deployment_id"]) or not valid_id(body["advisory_id"]): E422()
+        check_day(body)
+        if not is_int(body["until"]) or body["until"]<body["day"]: E422()
+        key=idem_key()
+        def fn():
+            stale_check(c,body["day"])
+            dep=c.execute("SELECT * FROM deployments WHERE deployment_id=?",(body["deployment_id"],)).fetchone()
+            if not dep: E404()
+            if kind=="team" and caller!="team:"+dep["team_id"]: E404()
+            open_rows=[r for r in rows_at(c,body["day"]) if r["deployment_id"]==body["deployment_id"] and r["advisory_id"]==body["advisory_id"]]
+            if not open_rows: E409("not_exposed")
+            c.execute("INSERT INTO acceptances VALUES(?,?,?,?,?)",(body["deployment_id"],body["advisory_id"],body["day"],body["until"],_CUR["rseq"]))
+            set_maxday(c,body["day"])
+            return 201,{"acceptance":{"deployment_id":body["deployment_id"],"advisory_id":body["advisory_id"],"from":body["day"],"until":body["until"]}}
         s,o,_=with_idem(c,caller,key,path,raw,fn); return s,o
 
     if method=="POST" and len(parts)==3 and parts[0]=="deployments" and parts[2]=="scans":
@@ -725,13 +921,13 @@ def handle(method, path, query, headers, raw):
             seen.add(k); norm.append({"ecosystem":eco,"package":p["package"],"version":p["version"]})
         key=idem_key()
         def fn():
-            stale_check(c,body["day"])
+            if body["day"]<get_maxday(c)-14: E409("stale_time")
             for e in norm:
                 if not find_release(c,e["ecosystem"],e["package"],e["version"]): E409("unknown_release")
             pkgs=sorted(norm,key=lambda x:(x["ecosystem"],x["package"]))
             c.execute("UPDATE deployments SET packages=?,last_scan_day=? WHERE deployment_id=?",(json.dumps(pkgs),body["day"],parts[1]))
             seq=c.execute("SELECT COUNT(*) n FROM scan_history WHERE deployment_id=?",(parts[1],)).fetchone()["n"]
-            c.execute("INSERT INTO scan_history VALUES(?,?,?,?)",(parts[1],body["day"],seq,json.dumps(pkgs)))
+            c.execute("INSERT INTO scan_history VALUES(?,?,?,?)",(parts[1],body["day"],seq,json.dumps(pkgs))) if False else c.execute("INSERT INTO scan_history(deployment_id,day,seq,packages,rseq) VALUES(?,?,?,?,?)",(parts[1],body["day"],seq,json.dumps(pkgs),_CUR["rseq"]))
             recompute_exposures(c,parts[1],body["day"])
             set_maxday(c,body["day"])
             dep2=c.execute("SELECT * FROM deployments WHERE deployment_id=?",(parts[1],)).fetchone()
@@ -754,7 +950,7 @@ def handle(method, path, query, headers, raw):
             nc=body["criticality"] if "criticality" in body else row["criticality"]
             nw=list(body["windows"]) if "windows" in body else json.loads(row["windows"])
             c.execute("UPDATE deployments SET criticality=?,windows=? WHERE deployment_id=?",(nc,json.dumps(nw),parts[1]))
-            c.execute("INSERT INTO changes(deployment_id,day,criticality,windows) VALUES(?,?,?,?)",(parts[1],body["day"],body.get("criticality"),json.dumps(list(body["windows"])) if "windows" in body else None))
+            c.execute("INSERT INTO changes(deployment_id,day,criticality,windows,rseq) VALUES(?,?,?,?,?)",(parts[1],body["day"],body.get("criticality"),json.dumps(list(body["windows"])) if "windows" in body else None,_CUR["rseq"]))
             set_maxday(c,body["day"])
             row2=c.execute("SELECT * FROM deployments WHERE deployment_id=?",(parts[1],)).fetchone()
             return 200,{"deployment":dep_obj(c,row2)}
@@ -782,7 +978,7 @@ def handle(method, path, query, headers, raw):
     if method=="GET" and path=="/exposures":
         if kind not in ("team","ops"): E403()
         for k in query.keys():
-            if k not in ("deployment_id","limit","after","ecosystem","as_of"): E422("query")
+            if k not in ("deployment_id","limit","after","ecosystem","as_of","known"): E422("query")
         limit=100
         if "limit" in query:
             try: limit=int(query["limit"][0])
@@ -802,41 +998,23 @@ def handle(method, path, query, headers, raw):
             if eco_filter not in ECOS: E422("ecosystem")
         as_of=None
         if "as_of" in query: as_of=parse_asof(c,query)
+        cutoff=parse_known(c,query,as_of)
         dep_filter=None
         if "deployment_id" in query:
             dep_filter=query["deployment_id"][0]
             dep=c.execute("SELECT * FROM deployments WHERE deployment_id=?",(dep_filter,)).fetchone()
             if not dep: E404()
             if kind=="team" and caller!="team:"+dep["team_id"]: E404()
-        if as_of is not None:
-            rows,adv_by,running_now=exposures_at(c,as_of)
-            vias={}
-            out=[]
-            for r in rows:
-                dep=c.execute("SELECT * FROM deployments WHERE deployment_id=?",(r["deployment_id"],)).fetchone()
-                if kind=="team" and caller!="team:"+dep["team_id"]: continue
-                if dep_filter and r["deployment_id"]!=dep_filter: continue
-                if eco_filter and r["eco"]!=eco_filter: continue
-                if after and not ((r["deployment_id"],r["advisory_id"])>after): continue
-                adv=adv_by[r["advisory_id"]]
-                if r["deployment_id"] not in vias: vias[r["deployment_id"]]=via_map(c,running_now.get(r["deployment_id"],{}))
-                out.append({"deployment_id":r["deployment_id"],"advisory_id":r["advisory_id"],"ecosystem":r["eco"],"package":r["pkg"],"version":r["version"],"via":vias[r["deployment_id"]].get((r["eco"],r["pkg"]),[]),"opened_day":r["opened_day"],"fix_by":r["fix_by"],"exploited":adv["exploited_day"] is not None and adv["exploited_day"]<=as_of,"overdue":as_of>r["fix_by"]})
-            has_more=len(out)>limit
-            return 200,{"exposures":out[:limit],"has_more":has_more}
-        rows=c.execute("SELECT * FROM exposures ORDER BY deployment_id,advisory_id").fetchall()
-        maxday=get_maxday(c)
-        out=[]; vias={}
+        D=as_of if as_of is not None else get_maxday(c)
+        rows=rows_at(c,D,cutoff)
+        out=[]
         for r in rows:
             dep=c.execute("SELECT * FROM deployments WHERE deployment_id=?",(r["deployment_id"],)).fetchone()
             if kind=="team" and caller!="team:"+dep["team_id"]: continue
             if dep_filter and r["deployment_id"]!=dep_filter: continue
-            adv=c.execute("SELECT * FROM advisories WHERE advisory_id=?",(r["advisory_id"],)).fetchone()
-            if eco_filter and r["eco"]!=eco_filter: continue
+            if eco_filter and r["ecosystem"]!=eco_filter: continue
             if after and not ((r["deployment_id"],r["advisory_id"])>after): continue
-            if r["deployment_id"] not in vias:
-                running={(e.get("ecosystem","plain"),e["package"]):e["version"] for e in json.loads(dep["packages"])}
-                vias[r["deployment_id"]]=via_map(c,running)
-            out.append({"deployment_id":r["deployment_id"],"advisory_id":r["advisory_id"],"ecosystem":r["eco"],"package":r["pkg"],"version":r["version"],"via":vias[r["deployment_id"]].get((r["eco"],r["pkg"]),[]),"opened_day":r["opened_day"],"fix_by":r["fix_by"],"exploited":adv["exploited_day"] is not None,"overdue":maxday>r["fix_by"]})
+            out.append(pub_row(r))
         has_more=len(out)>limit
         return 200,{"exposures":out[:limit],"has_more":has_more}
 
@@ -855,7 +1033,8 @@ def handle(method, path, query, headers, raw):
             dep_rows={r["deployment_id"]:r for r in c.execute("SELECT * FROM deployments").fetchall()}
             running_of={}
             for did,row in dep_rows.items():
-                running_of[did]={(e.get("ecosystem","plain"),e["package"]):e["version"] for e in json.loads(row["packages"])}
+                rr,_lsd=running_at(c,did,get_maxday(c))
+                running_of[did]=rr
             def targets_of(k):
                 eco,pkg=k
                 return [rel["version"] for rel in c.execute("SELECT * FROM releases WHERE eco=? AND pkg=?",(eco,pkg)).fetchall() if not is_yanked(c,eco,pkg,rel["version"])]
@@ -875,16 +1054,21 @@ def handle(method, path, query, headers, raw):
                 return len(grouped)+sum(1 for u in ups if u["ecosystem"]=="plain")
             # ranked closeable exposures
             cands=[]
-            for r in c.execute("SELECT * FROM exposures ORDER BY deployment_id,advisory_id").fetchall():
+            for r in rows_at(c,d):
+                if r["accepted_until"] is not None: continue
                 dep=dep_rows[r["deployment_id"]]
                 if d%7 not in json.loads(dep["windows"]): continue
                 if r["deployment_id"] in frozen: continue
                 adv=c.execute("SELECT * FROM advisories WHERE advisory_id=?",(r["advisory_id"],)).fetchone()
-                eco=r["eco"]; k=(eco,r["pkg"])
+                eco=r["ecosystem"]; k=(eco,r["package"])
                 closing_orders=sorted({vorder(eco,v) for v in targets_of(k) if vorder(eco,v)>vorder(eco,r["version"]) and not any(in_range(v,rng,eco) for rng in json.loads(adv["ranges"]))})
                 if not closing_orders: continue
                 relmap={vorder(eco,rel["version"]):rel["version"] for rel in c.execute("SELECT * FROM releases WHERE eco=? AND pkg=?",(eco,r["pkg"])).fetchall()}
-                cands.append({"dep":r["deployment_id"],"adv":r["advisory_id"],"row":r,"dep_row":dep,"adv_row":adv,"eco":eco,"pkg":r["pkg"],"closing":closing_orders,"relmap":relmap,"w":weight(c,r,dep,adv,d)})
+                crit=dep["criticality"]
+                w=crit*r["_severity"]*(10 if r["exploited"] else 1)*(5 if d>r["fix_by"] else 1)
+                # cand row shim for weight()/search: use dict-like with eco/pkg/version
+                shim={"deployment_id":r["deployment_id"],"advisory_id":r["advisory_id"],"eco":eco,"pkg":r["package"],"version":r["version"],"opened_day":r["opened_day"],"fix_by":r["fix_by"]}
+                cands.append({"dep":r["deployment_id"],"adv":r["advisory_id"],"row":shim,"dep_row":dep,"adv_row":adv,"eco":eco,"pkg":r["package"],"closing":closing_orders,"relmap":relmap,"w":w})
             cands.sort(key=lambda x:(-x["w"],x["dep"],x["adv"]))
             upgrades=[]; used=set()
             # bundle search (world-style DFS), defined inline in loop below
@@ -960,31 +1144,21 @@ def handle(method, path, query, headers, raw):
 
     if method=="GET" and path=="/summary":
         if kind!="ops": E403()
-        if "as_of" in query:
-            for k in query.keys():
-                if k!="as_of": E422("query")
-            d=parse_asof(c,query)
-            rows,adv_by,_=exposures_at(c,d)
-            risk=0; overdue=0; exploited_open=0
-            for r in rows:
-                adv=adv_by[r["advisory_id"]]
-                crit,_w=settings_at(c,r["deployment_id"],d)
-                expl=10 if (adv["exploited_day"] is not None and adv["exploited_day"]<=d) else 1
-                risk+=crit*adv["severity"]*expl*(5 if d>r["fix_by"] else 1)
-                if d>r["fix_by"]: overdue+=1
-                if adv["exploited_day"] is not None and adv["exploited_day"]<=d: exploited_open+=1
-            return 200,{"day":d,"open_exposures":len(rows),"overdue":overdue,"exploited_open":exploited_open,"risk":risk}
-        elif query: E422("query")
-        d=get_maxday(c)
-        rows=c.execute("SELECT * FROM exposures").fetchall()
+        for k in query.keys():
+            if k not in ("as_of","known"): E422("query")
+        as_of=None
+        if "as_of" in query: as_of=parse_asof(c,query)
+        cutoff=parse_known(c,query,as_of)
+        D=as_of if as_of is not None else get_maxday(c)
+        rows=rows_at(c,D,cutoff)
         risk=0; overdue=0; exploited_open=0
         for r in rows:
-            dep=c.execute("SELECT * FROM deployments WHERE deployment_id=?",(r["deployment_id"],)).fetchone()
-            adv=c.execute("SELECT * FROM advisories WHERE advisory_id=?",(r["advisory_id"],)).fetchone()
-            risk+=weight(c,r,dep,adv,d)
-            if d>r["fix_by"]: overdue+=1
-            if adv["exploited_day"] is not None: exploited_open+=1
-        return 200,{"day":d,"open_exposures":len(rows),"overdue":overdue,"exploited_open":exploited_open,"risk":risk}
+            if r["overdue"]: overdue+=1
+            if r["exploited"]: exploited_open+=1
+            if r["accepted_until"] is None:
+                crit,_w=settings_at(c,r["deployment_id"],D,cutoff)
+                risk+=crit*r["_severity"]*(10 if r["exploited"] else 1)*(5 if D>r["fix_by"] else 1)
+        return 200,{"day":D,"open_exposures":len(rows),"overdue":overdue,"exploited_open":exploited_open,"risk":risk}
 
     E404()
 
