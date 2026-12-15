@@ -42,13 +42,13 @@ class History:
 
 def export(blocks):
     packed = b"".join(blocks)
-    return {"format": "exposure-2", "sha256": hashlib.sha256(packed).hexdigest(),
+    return {"format": "exposure-3", "sha256": hashlib.sha256(packed).hexdigest(),
             "events": base64.b64encode(packed).decode("ascii")}
 
 
 def unpack(doc):
     fields(doc, ("format", "sha256", "events"))
-    require(doc["format"] in ("exposure-1", "exposure-2") and type(doc["events"]) is str)
+    require(doc["format"] in ("exposure-1", "exposure-2", "exposure-3") and type(doc["events"]) is str)
     try:
         packed = base64.b64decode(doc["events"], validate=True)
         require(hashlib.sha256(packed).hexdigest() == doc["sha256"])
@@ -63,9 +63,9 @@ def unpack(doc):
         raise Failure() from None
 
 
-def header(initial, legacy=0):
-    # The initial segment of a migrated log has the stage-1 response shape.
-    return encode({"initial": initial, "legacy": legacy})
+def header(initial, legacy=0, previous=0):
+    # A stage-2 export may itself start with events imported from stage 1.
+    return encode({"initial": initial, "legacy": legacy, "previous": previous})
 
 
 def legacy_plan(path, body, plan):
@@ -82,7 +82,7 @@ def legacy_plan(path, body, plan):
 
 def old_record(value):
     if isinstance(value, dict):
-        return {k: old_record(v) for k, v in value.items() if k != "ecosystem"}
+        return {k: old_record(v) for k, v in value.items() if k not in ("ecosystem", "requires")}
     if isinstance(value, list):
         return [old_record(v) for v in value]
     return value
@@ -90,9 +90,12 @@ def old_record(value):
 
 def replay(events):
     info = decode(next(events, b""))
-    fields(info, ("initial", "legacy"))
+    fields(info, ("initial", "legacy", "previous"))
+    previous = info["previous"]
+    number(previous)
     initial, legacy = info["initial"], info["legacy"]
     number(legacy)
+    require(not previous or previous >= legacy)
     if initial is not None:
         reset(initial)
     fleet = Fleet(initial)
@@ -101,6 +104,8 @@ def replay(events):
         require(type(row) is list and len(row) == 5)
         who, key, path, body, plan = row
         require(type(who) is str and who in fleet.tokens and type(path) is str)
+        if previous or legacy:
+            require(type(body) is dict and "requires" not in body)
         if legacy:
             plan = legacy_plan(path, body, plan)
         response, fresh = fleet.submit(who, key, path, body, plan)
@@ -109,7 +114,14 @@ def replay(events):
             status, data = response
             fleet.replies[who, key] = path, body, (status, old_record(data))
             legacy -= 1
-    require(legacy == 0)
+        elif previous and "release" in response[1]:
+            # Preserve the pre-requirements release wire format.
+            del response[1]["release"]["requires"]
+        if previous:
+            previous -= 1
+            if previous == 0:
+                fleet.floor = fleet.day
+    require(legacy == previous == 0)
     return fleet
 
 
@@ -185,6 +197,10 @@ class Store:
             require(events)
             if doc["format"] == "exposure-1":
                 events[0] = header(decode(events[0]), len(events) - 1)
+            elif doc["format"] == "exposure-2":
+                old = decode(events[0])
+                fields(old, ("initial", "legacy"))
+                events[0] = header(old["initial"], old["legacy"], len(events) - 1)
             fleet = replay(iter(events))
         except Failure:
             raise Failure() from None
