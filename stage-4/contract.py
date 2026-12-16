@@ -18,6 +18,9 @@ ROUTES = {
     "POST": [
         (r"/yanks", "yanks", ("feed",)),
         (r"/freezes", "freezes", ("team", "ops")),
+        (r"/acceptances", "acceptances", ("team", "ops")),
+        (r"/advisories/([^/]+)/amendments", "amendments", ("feed",)),
+        (r"/advisories/([^/]+)/withdrawal", "withdrawal", ("feed",)),
         (r"/tokens", "tokens", ("ops",)),
         (r"/releases", "releases", ("feed",)),
         (r"/advisories", "advisories", ("feed",)),
@@ -146,7 +149,17 @@ def check_range(eco, r):
     require(a is None or z is None or version(eco, a) < version(eco, z))
 
 
-def mutation(op, b, key):
+def check_ranges(eco, ranges):
+    require(type(ranges) is list and 1 <= len(ranges) <= 10)
+    for r in ranges:
+        if eco is None:
+            # On a missing advisory the path error wins over validation.
+            fields(r, ("introduced", "fixed"))
+        else:
+            check_range(eco, r)
+
+
+def mutation(op, b, key, eco=None):
     require(type(b) is dict and "day" in b)
     number(b["day"])
     string(key)
@@ -169,17 +182,30 @@ def mutation(op, b, key):
         string(b["deployment_id"], ID)
         number(b["from"], b["day"])
         number(b["until"], b["from"])
+    elif op == "acceptances":
+        fields(b, ("day", "deployment_id", "advisory_id", "until"))
+        string(b["deployment_id"], ID)
+        string(b["advisory_id"], ID)
+        number(b["until"], b["day"])
+    elif op == "amendments":
+        fields(b, ("day",), ("ranges", "severity"))
+        require(len(b) > 1)
+        if "severity" in b:
+            number(b["severity"], 0, 100)
+        if "ranges" in b:
+            check_ranges(eco, b["ranges"])
     elif op == "advisories":
         fields(b, ("day", "advisory_id", "package", "severity", "likelihood", "ranges"), ("ecosystem",))
         string(b["advisory_id"], ID)
         eco = check_package(b)
         number(b["severity"], 0, 100)
         number(b["likelihood"], 0, 1000)
-        require(type(b["ranges"]) is list and 1 <= len(b["ranges"]) <= 10)
-        for r in b["ranges"]:
-            check_range(eco, r)
-    elif op == "exploited":
+        check_ranges(eco, b["ranges"])
+    elif op == "withdrawal":
         fields(b, ("day",))
+    elif op == "exploited":
+        fields(b, ("day",), ("since",))
+        number(b.get("since", b["day"]), 0, b["day"])
     elif op == "tokens":
         fields(b, ("day", "token"), ("role", "team_id"))
         string(b["token"])
