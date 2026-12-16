@@ -15,6 +15,7 @@ import heapq
 import json
 import re
 import sys
+import time
 import traceback
 
 PKG_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")
@@ -22,7 +23,8 @@ ID_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,64}$")
 VER_RE = re.compile(
     r"^(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})$"
 )
-EXPORT_FORMAT = "exposure-stage2-v1"
+EXPORT_FORMAT = "exposure-stage3-v1"
+EXPORT_FORMAT_V2 = "exposure-stage2-v1"
 EXPORT_FORMAT_V1 = "exposure-stage1-v1"
 _UNSET = object()
 
@@ -361,6 +363,8 @@ def empty_state():
         "plans": {},
         "idempotency": {},
         "freezes": {},
+        "asof_floor": 0,
+        "exposure_history": {},
     }
 
 
@@ -637,7 +641,7 @@ def validate_state_v1_or_raise(st):
                 raise e422()
 
 
-def validate_state_or_raise(st):
+def validate_state_v2_or_raise(st):
     """Deep-validate a stage-2 internal state."""
     if not isinstance(st, dict):
         raise e422()
@@ -865,6 +869,296 @@ def validate_state_or_raise(st):
                 raise e422()
 
 
+def validate_state_or_raise(st):
+    """Deep-validate a stage-2 internal state."""
+    if not isinstance(st, dict):
+        raise e422()
+    expected = {
+        "max_day", "teams", "deployments", "special_tokens", "ever_tokens",
+        "releases", "advisories", "exposures", "plans", "idempotency", "freezes",
+        "asof_floor", "exposure_history",
+    }
+    if set(st.keys()) != expected:
+        raise e422()
+    if not is_int(st["max_day"]) or st["max_day"] < 0:
+        raise e422()
+    if not is_int(st.get("asof_floor")) or st["asof_floor"] < 0 or st["asof_floor"] > st["max_day"]:
+        raise e422()
+    teams = st["teams"]
+    if not isinstance(teams, dict):
+        raise e422()
+    current_tokens = []
+    for tid, t in teams.items():
+        v_id(tid)
+        if not isinstance(t, dict) or set(t.keys()) != {"team_id", "token"}:
+            raise e422()
+        if t["team_id"] != tid or not is_nonempty_str(t["token"]):
+            raise e422()
+        current_tokens.append(t["token"])
+    sp = st["special_tokens"]
+    if not isinstance(sp, dict) or set(sp.keys()) != {"feed", "scanner", "ops"}:
+        raise e422()
+    for role in ("feed", "scanner", "ops"):
+        v = sp[role]
+        if v is None:
+            if teams:
+                raise e422()
+            continue
+        if not is_nonempty_str(v):
+            raise e422()
+        current_tokens.append(v)
+    if len(current_tokens) != len(set(current_tokens)):
+        raise e422()
+    ever = st["ever_tokens"]
+    if not isinstance(ever, dict):
+        raise e422()
+    for tok, val in ever.items():
+        if not is_nonempty_str(tok) or val != 1 or isinstance(val, bool):
+            raise e422()
+    for tok in current_tokens:
+        if tok not in ever:
+            raise e422()
+    releases = st["releases"]
+    if not isinstance(releases, dict):
+        raise e422()
+    for comp, vers in releases.items():
+        eco, pkg = split_pkey(comp)
+        if eco not in ECOSYSTEMS:
+            raise e422()
+        v_package(pkg)
+        if not isinstance(vers, dict):
+            raise e422()
+        for cid, rel in vers.items():
+            if not isinstance(rel, dict) or set(rel.keys()) != {"text", "day", "yanked_day", "requires"}:
+                raise e422()
+            reqs = rel["requires"]
+            if not isinstance(reqs, list) or len(reqs) > 10:
+                raise e422()
+            seen_req = set()
+            for rq in reqs:
+                if not isinstance(rq, dict) or set(rq.keys()) != {"package", "range"}:
+                    raise e422()
+                v_package(rq["package"])
+                if rq["package"] == pkg or rq["package"] in seen_req:
+                    raise e422()
+                seen_req.add(rq["package"])
+                v_ranges_eco([rq["range"]], eco)
+            v_version_eco(eco, rel["text"])
+            if cid != cid_of(eco, rel["text"]):
+                raise e422()
+            if not is_int(rel["day"]) or rel["day"] < 0:
+                raise e422()
+            yd = rel["yanked_day"]
+            if yd is not None and (not is_int(yd) or yd < rel["day"]):
+                raise e422()
+    advisories = st["advisories"]
+    if not isinstance(advisories, dict):
+        raise e422()
+    for aid, a in advisories.items():
+        v_id(aid)
+        if not isinstance(a, dict) or set(a.keys()) != {
+            "advisory_id", "ecosystem", "package", "ranges", "severity",
+            "likelihood", "published_day", "exploited_day",
+        }:
+            raise e422()
+        if a["advisory_id"] != aid or a["ecosystem"] not in ECOSYSTEMS:
+            raise e422()
+        v_package(a["package"])
+        v_ranges_eco(a["ranges"], a["ecosystem"])
+        if not is_int(a["severity"]) or not (0 <= a["severity"] <= 100):
+            raise e422()
+        if not is_int(a["likelihood"]) or not (0 <= a["likelihood"] <= 1000):
+            raise e422()
+        if not is_int(a["published_day"]) or a["published_day"] < 0:
+            raise e422()
+        ed = a["exploited_day"]
+        if ed is not None and (not is_int(ed) or ed < a["published_day"]):
+            raise e422()
+    deps = st["deployments"]
+    if not isinstance(deps, dict):
+        raise e422()
+    for did, d in deps.items():
+        v_id(did)
+        if not isinstance(d, dict) or set(d.keys()) != {
+            "deployment_id", "team_id", "criticality", "windows", "packages",
+            "last_scan_day", "changes", "scan_history", "base_criticality",
+            "base_windows",
+        }:
+            raise e422()
+        if d["deployment_id"] != did or d["team_id"] not in teams:
+            raise e422()
+        v_criticality(d["criticality"])
+        v_windows(d["windows"])
+        v_criticality(d["base_criticality"])
+        v_windows(d["base_windows"])
+        if not isinstance(d["scan_history"], list):
+            raise e422()
+        last_scan_day_seen = -1
+        for sh in d["scan_history"]:
+            if not isinstance(sh, dict) or set(sh.keys()) != {"day", "packages"}:
+                raise e422()
+            if not is_int(sh["day"]) or sh["day"] < last_scan_day_seen or sh["day"] < 0:
+                raise e422()
+            last_scan_day_seen = sh["day"]
+            if not isinstance(sh["packages"], dict):
+                raise e422()
+            for comp2, ver2 in sh["packages"].items():
+                eco2, pkg2 = split_pkey(comp2)
+                if eco2 not in ECOSYSTEMS:
+                    raise e422()
+                v_package(pkg2)
+                v_version_eco(eco2, ver2)
+                if cid_of(eco2, ver2) not in releases.get(comp2, {}):
+                    raise e422()
+        if not isinstance(d["packages"], dict):
+            raise e422()
+        for comp, ver in d["packages"].items():
+            eco, pkg = split_pkey(comp)
+            if eco not in ECOSYSTEMS:
+                raise e422()
+            v_package(pkg)
+            v_version_eco(eco, ver)
+            if cid_of(eco, ver) not in releases.get(comp, {}):
+                raise e422()
+        lsd = d["last_scan_day"]
+        if lsd is not None and (not is_int(lsd) or lsd < 0):
+            raise e422()
+        if not isinstance(d["changes"], list):
+            raise e422()
+        last_day = -1
+        for ch in d["changes"]:
+            if not isinstance(ch, dict) or set(ch.keys()) != {"day", "criticality", "windows"}:
+                raise e422()
+            if not is_int(ch["day"]) or ch["day"] < last_day:
+                raise e422()
+            last_day = ch["day"]
+            if ch["criticality"] is None and ch["windows"] is None:
+                raise e422()
+            if ch["criticality"] is not None:
+                v_criticality(ch["criticality"])
+            if ch["windows"] is not None:
+                v_windows(ch["windows"])
+    exposures = st["exposures"]
+    if not isinstance(exposures, dict):
+        raise e422()
+    for did, by_adv in exposures.items():
+        if did not in deps or not isinstance(by_adv, dict):
+            raise e422()
+        for aid, e in by_adv.items():
+            if aid not in advisories or not isinstance(e, dict):
+                raise e422()
+            if set(e.keys()) != {
+                "deployment_id", "advisory_id", "ecosystem", "package",
+                "version", "opened_day", "fix_by",
+            }:
+                raise e422()
+            adv = advisories[aid]
+            dep = deps[did]
+            comp = pkey(adv["ecosystem"], adv["package"])
+            if (
+                e["deployment_id"] != did or e["advisory_id"] != aid
+                or e["ecosystem"] != adv["ecosystem"] or e["package"] != adv["package"]
+                or dep["packages"].get(comp) != e["version"]
+            ):
+                raise e422()
+            v_version_eco(adv["ecosystem"], e["version"])
+            if not any(range_contains_eco(adv["ecosystem"],
+                                           ver_key(adv["ecosystem"], e["version"]), r)
+                       for r in adv["ranges"]):
+                raise e422()
+            if not is_int(e["opened_day"]) or e["opened_day"] < 0:
+                raise e422()
+            if e["fix_by"] != e["opened_day"] + fix_by_delta(adv["severity"]):
+                raise e422()
+    plans = st["plans"]
+    if not isinstance(plans, dict):
+        raise e422()
+    for day_key, p in plans.items():
+        if not isinstance(p, dict) or set(p.keys()) != {"day", "slots", "upgrades"}:
+            raise e422()
+        if not is_int(p["day"]) or p["day"] < 0 or str(p["day"]) != day_key:
+            raise e422()
+        if not is_int(p["slots"]) or not (0 <= p["slots"] <= 1000):
+            raise e422()
+        if not isinstance(p["upgrades"], list):
+            raise e422()
+        seen = set()
+        for u in p["upgrades"]:
+            if not isinstance(u, dict) or set(u.keys()) != {
+                "deployment_id", "ecosystem", "package", "version",
+            }:
+                raise e422()
+            if u["deployment_id"] not in deps or u["ecosystem"] not in ECOSYSTEMS:
+                raise e422()
+            v_package(u["package"])
+            v_version_eco(u["ecosystem"], u["version"])
+            comp = pkey(u["ecosystem"], u["package"])
+            if cid_of(u["ecosystem"], u["version"]) not in releases.get(comp, {}):
+                raise e422()
+            if (u["deployment_id"], comp) in seen:
+                raise e422()
+            seen.add((u["deployment_id"], comp))
+    freezes = st["freezes"]
+    if not isinstance(freezes, dict):
+        raise e422()
+    for did, lst in freezes.items():
+        if did not in deps or not isinstance(lst, list):
+            raise e422()
+        for f in lst:
+            if not isinstance(f, dict) or set(f.keys()) != {"from", "until", "day"}:
+                raise e422()
+            if not is_int(f["from"]) or not is_int(f["until"]) or not is_int(f["day"]):
+                raise e422()
+            if f["from"] < f["day"] or f["until"] < f["from"] or f["day"] < 0:
+                raise e422()
+    hist = st["exposure_history"]
+    if not isinstance(hist, dict):
+        raise e422()
+    for did, by_adv in hist.items():
+        if did not in deps or not isinstance(by_adv, dict):
+            raise e422()
+        for aid, ivs in by_adv.items():
+            if aid not in advisories or not isinstance(ivs, list):
+                raise e422()
+            prev_closed = 0
+            prev_open = None
+            for iv in ivs:
+                if not isinstance(iv, dict) or set(iv.keys()) != {"opened_day", "fix_by", "closed_day"}:
+                    raise e422()
+                if not is_int(iv["opened_day"]) or iv["opened_day"] < 0:
+                    raise e422()
+                if iv["fix_by"] != iv["opened_day"] + fix_by_delta(advisories[aid]["severity"]):
+                    raise e422()
+                if prev_open is not None and iv["opened_day"] < prev_closed:
+                    raise e422()
+                cd = iv["closed_day"]
+                if cd is not None and (not is_int(cd) or cd < iv["opened_day"]):
+                    raise e422()
+                prev_closed = cd if cd is not None else 10**18
+                prev_open = iv["opened_day"]
+    idem = st["idempotency"]
+    if not isinstance(idem, dict):
+        raise e422()
+    for caller_key, by_key in idem.items():
+        if not isinstance(caller_key, str) or not isinstance(by_key, dict):
+            raise e422()
+        for k, rec in by_key.items():
+            if not isinstance(k, str) or not (1 <= len(k) <= 200):
+                raise e422()
+            if not isinstance(rec, dict) or set(rec.keys()) != {
+                "path", "fingerprint", "status", "response",
+            }:
+                raise e422()
+            if not isinstance(rec["path"], str) or not rec["path"].startswith("/"):
+                raise e422()
+            if not isinstance(rec["fingerprint"], str):
+                raise e422()
+            if not is_int(rec["status"]) or not (100 <= rec["status"] <= 599):
+                raise e422()
+            if not isinstance(rec["response"], dict):
+                raise e422()
+
+
 # ------------------------------------------------------------------- service
 class Service:
     def __init__(self, state=None, persist=None):
@@ -963,6 +1257,16 @@ class Service:
     def error_body(self, code):
         return {"error": {"code": code, "message": code}}
 
+    def _history_open(self, dep_id, aid, opened_day, fix_by):
+        by_adv = self.state["exposure_history"].setdefault(dep_id, {})
+        by_adv.setdefault(aid, []).append(
+            {"opened_day": opened_day, "fix_by": fix_by, "closed_day": None})
+
+    def _history_close(self, dep_id, aid, day):
+        ivs = self.state["exposure_history"].get(dep_id, {}).get(aid)
+        if ivs and ivs[-1]["closed_day"] is None:
+            ivs[-1]["closed_day"] = day
+
     def recompute_deployment(self, dep_id, event_day):
         st = self.state
         dep = st["deployments"][dep_id]
@@ -976,6 +1280,7 @@ class Service:
                 for r in adv["ranges"]
             ):
                 del open_map[aid]
+                self._history_close(dep_id, aid, event_day)
         # open new / update version of continuing
         for aid, adv in st["advisories"].items():
             ver = dep["packages"].get(pkey(adv["ecosystem"], adv["package"]))
@@ -995,21 +1300,152 @@ class Service:
                         "opened_day": event_day,
                         "fix_by": event_day + fix_by_delta(adv["severity"]),
                     }
+                    self._history_open(dep_id, aid, event_day,
+                                       event_day + fix_by_delta(adv["severity"]))
         if not open_map:
             st["exposures"].pop(dep_id, None)
 
-    def exposure_obj(self, exp, adv):
+    def exposure_obj(self, exp, adv, via=None):
+        if via is None:
+            dep = self.state["deployments"].get(exp["deployment_id"])
+            via = self.via_for(dep["packages"], pkey(exp["ecosystem"], exp["package"])) if dep else []
         return {
             "deployment_id": exp["deployment_id"],
             "advisory_id": exp["advisory_id"],
             "ecosystem": exp["ecosystem"],
             "package": exp["package"],
             "version": exp["version"],
+            "via": via,
             "opened_day": exp["opened_day"],
             "fix_by": exp["fix_by"],
             "exploited": adv["exploited_day"] is not None,
             "overdue": self.max_day() > exp["fix_by"],
         }
+
+    def requires_of(self, comp, version_text):
+        """[(required_comp, range_obj)] listed by the release of comp at
+        version_text (equivalence lookup), [] if none/not released."""
+        eco, pkg = split_pkey(comp)
+        rel = self.state["releases"].get(comp, {}).get(cid_of(eco, version_text))
+        if rel is None:
+            return []
+        return [(pkey(eco, rq["package"]), rq["range"]) for rq in rel["requires"]]
+
+    def via_for(self, packages, target_comp):
+        """Top-level package names reaching target_comp by following listed
+        requirements among run packages (packages: comp -> version text)."""
+        if target_comp not in packages:
+            return []
+        # edges comp -> required comps (only between run packages)
+        preds = {}
+        required_by_other = set()
+        for comp, ver in packages.items():
+            for rcomp, _rng in self.requires_of(comp, ver):
+                if rcomp in packages:
+                    preds.setdefault(rcomp, set()).add(comp)
+                    if rcomp != comp:
+                        required_by_other.add(rcomp)
+        # ancestors of target (including itself) via reverse BFS
+        seen = {target_comp}
+        stack = [target_comp]
+        while stack:
+            cur = stack.pop()
+            for pre in preds.get(cur, ()):
+                if pre not in seen:
+                    seen.add(pre)
+                    stack.append(pre)
+        names = []
+        seen_names = set()
+        for comp in seen:
+            if comp in required_by_other:
+                continue
+            _eco, pkg = split_pkey(comp)
+            if pkg not in seen_names:
+                seen_names.add(pkg)
+                names.append(pkg)
+        names.sort()
+        return names
+
+    def _runs_at(self, dep, as_of):
+        for entry in reversed(dep["scan_history"]):
+            if entry["day"] <= as_of:
+                return entry["packages"], entry["day"]
+        return {}, None
+
+    def _crit_windows_at(self, dep, as_of):
+        crit = dep["base_criticality"]
+        windows = list(dep["base_windows"])
+        for ch in dep["changes"]:
+            if ch["day"] > as_of:
+                break
+            if ch["criticality"] is not None:
+                crit = ch["criticality"]
+            if ch["windows"] is not None:
+                windows = list(ch["windows"])
+        return crit, windows
+
+    def _parse_as_of(self, query):
+        if "as_of" not in query:
+            return None
+        raw_vals = query["as_of"]
+        raw = raw_vals[0] if raw_vals else ""
+        if re.match(r"^-?[0-9]+$", raw) is None:
+            raise e422()
+        v = int(raw)
+        if v < 0 or v > self.max_day() or v < self.state["asof_floor"]:
+            raise e422()
+        return v
+
+    def _deployment_obj_at(self, dep, as_of):
+        crit, windows = self._crit_windows_at(dep, as_of)
+        runs, last_day = self._runs_at(dep, as_of)
+        entries = []
+        for comp, ver in runs.items():
+            eco, pkg = split_pkey(comp)
+            entries.append({"ecosystem": eco, "package": pkg, "version": ver})
+        entries.sort(key=lambda e: (e["ecosystem"], e["package"]))
+        return {
+            "deployment_id": dep["deployment_id"],
+            "team_id": dep["team_id"],
+            "criticality": crit,
+            "windows": windows,
+            "packages": entries,
+            "last_scan_day": last_day,
+        }
+
+    def _historical_rows(self, as_of):
+        """[(dep_id, adv_id, row_dict, adv, fix_by, dep)] open at end of as_of."""
+        rows = []
+        hist = self.state["exposure_history"]
+        for dep_id in sorted(hist.keys()):
+            dep = self.state["deployments"][dep_id]
+            runs, _lsd = self._runs_at(dep, as_of)
+            via_cache = {}
+            for aid in sorted(hist[dep_id].keys()):
+                adv = self.state["advisories"][aid]
+                for iv in hist[dep_id][aid]:
+                    if iv["opened_day"] <= as_of and (iv["closed_day"] is None or iv["closed_day"] > as_of):
+                        comp = pkey(adv["ecosystem"], adv["package"])
+                        ver = runs.get(comp)
+                        if ver is None:
+                            break
+                        if comp not in via_cache:
+                            via_cache[comp] = self.via_for(runs, comp)
+                        row = {
+                            "deployment_id": dep_id,
+                            "advisory_id": aid,
+                            "ecosystem": adv["ecosystem"],
+                            "package": adv["package"],
+                            "version": ver,
+                            "via": via_cache[comp],
+                            "opened_day": iv["opened_day"],
+                            "fix_by": iv["fix_by"],
+                            "exploited": adv["exploited_day"] is not None and adv["exploited_day"] <= as_of,
+                            "overdue": as_of > iv["fix_by"],
+                        }
+                        rows.append((dep_id, aid, row, adv, iv["fix_by"], dep))
+                        break
+        return rows
 
     @staticmethod
     def weight_on(criticality, severity, exploited_day, fix_by, day):
@@ -1165,11 +1601,14 @@ class Service:
 
         # ---- GET endpoints (no body/idempotency/stale) ----
         if route == "get_deployment":
-            return 200, {"deployment": self.deployment_obj(dep)}
+            as_of = self._parse_as_of(query)
+            if as_of is None:
+                return 200, {"deployment": self.deployment_obj(dep)}
+            return 200, {"deployment": self._deployment_obj_at(dep, as_of)}
         if route == "get_advisory":
             return 200, {"advisory": self.advisory_obj(adv)}
         if route == "summary":
-            return 200, self._summary()
+            return 200, self._summary(self._parse_as_of(query))
         if route == "exposures":
             return 200, self._exposures(caller, query)
 
@@ -1178,10 +1617,27 @@ class Service:
 
         if route == "releases":
             def validate(b):
-                require_fields(b, {"package", "version", "day"}, {"ecosystem"})
+                require_fields(b, {"package", "version", "day"}, {"ecosystem", "requires"})
                 eco = v_ecosystem(b)
-                return {"ecosystem": eco, "package": v_package(b["package"]),
-                        "version": v_version_eco(eco, b["version"]), "day": v_day(b)}
+                pkg = v_package(b["package"])
+                reqs = []
+                if "requires" in b:
+                    raw_reqs = b["requires"]
+                    if not isinstance(raw_reqs, list) or len(raw_reqs) > 10:
+                        raise e422()
+                    seen_req = set()
+                    for rq in raw_reqs:
+                        if not isinstance(rq, dict) or set(rq.keys()) != {"package", "range"}:
+                            raise e422()
+                        rp = v_package(rq["package"])
+                        if rp == pkg or rp in seen_req:
+                            raise e422()
+                        seen_req.add(rp)
+                        rng = v_ranges_eco([rq["range"]], eco)[0]
+                        reqs.append({"package": rp, "range": rng})
+                return {"ecosystem": eco, "package": pkg,
+                        "version": v_version_eco(eco, b["version"]), "day": v_day(b),
+                        "requires": reqs}
 
             def execute(d):
                 comp = pkey(d["ecosystem"], d["package"])
@@ -1189,11 +1645,13 @@ class Service:
                 cid = cid_of(d["ecosystem"], d["version"])
                 if cid in rel:
                     return 409, self.error_body("already_released")
-                rel[cid] = {"text": d["version"], "day": d["day"], "yanked_day": None}
+                rel[cid] = {"text": d["version"], "day": d["day"], "yanked_day": None,
+                            "requires": copy.deepcopy(d["requires"])}
                 self.touch_day(d["day"])
                 return 201, {"release": {"ecosystem": d["ecosystem"],
                                           "package": d["package"],
-                                          "version": d["version"], "day": d["day"]}}
+                                          "version": d["version"], "day": d["day"],
+                                          "requires": copy.deepcopy(d["requires"])}}
             return self.idempotent(caller, token, path, body, headers, replay, validate, execute)
 
         if route == "advisories":
@@ -1241,6 +1699,8 @@ class Service:
                             "opened_day": d["day"],
                             "fix_by": d["day"] + fix_by_delta(d["severity"]),
                         }
+                        self._history_open(dep_id, d["advisory_id"], d["day"],
+                                           d["day"] + fix_by_delta(d["severity"]))
                 self.touch_day(d["day"])
                 return 201, {"advisory": self.advisory_obj(adv_obj)}
             return self.idempotent(caller, token, path, body, headers, replay, validate, execute)
@@ -1290,6 +1750,8 @@ class Service:
                     pkey(it["ecosystem"], it["package"]): it["version"]
                     for it in d["packages"]
                 }
+                dep["scan_history"].append(
+                    {"day": d["day"], "packages": dict(dep["packages"])})
                 dep["last_scan_day"] = d["day"]
                 self.touch_day(d["day"])
                 self.recompute_deployment(dep["deployment_id"], d["day"])
@@ -1517,6 +1979,9 @@ class Service:
                 "packages": {},
                 "last_scan_day": None,
                 "changes": [],
+                "scan_history": [],
+                "base_criticality": v_criticality(d["criticality"]),
+                "base_windows": v_windows(d["windows"]),
             }
         fresh = empty_state()
         fresh["teams"] = teams
@@ -1537,12 +2002,76 @@ class Service:
         if doc["format"] == EXPORT_FORMAT:
             validate_state_or_raise(state)
             return copy.deepcopy(state)
+        if doc["format"] == EXPORT_FORMAT_V2:
+            validate_state_v2_or_raise(state)
+            converted = self._convert_v2_state(state)
+            validate_state_or_raise(converted)
+            return converted
         if doc["format"] == EXPORT_FORMAT_V1:
             validate_state_v1_or_raise(state)
-            converted = self._convert_v1_state(state)
+            v2state = self._convert_v1_state(state)
+            converted = self._convert_v2_state(v2state)
             validate_state_or_raise(converted)
             return converted
         raise e422()
+
+    def _convert_v2_state(self, v2):
+        """Stage-2 state -> stage-3 state (releases require nothing,
+        history synthesised from current records, as_of floor set)."""
+        st = empty_state()
+        st["max_day"] = v2["max_day"]
+        st["teams"] = copy.deepcopy(v2["teams"])
+        st["special_tokens"] = copy.deepcopy(v2["special_tokens"])
+        st["ever_tokens"] = copy.deepcopy(v2["ever_tokens"])
+        days = [v2["max_day"]]
+        releases = {}
+        for comp, vers in v2["releases"].items():
+            releases[comp] = {}
+            for cid, rel in vers.items():
+                releases[comp][cid] = {"text": rel["text"], "day": rel["day"],
+                                        "yanked_day": rel["yanked_day"], "requires": []}
+                days.append(rel["day"])
+                if rel["yanked_day"] is not None:
+                    days.append(rel["yanked_day"])
+        st["releases"] = releases
+        st["advisories"] = copy.deepcopy(v2["advisories"])
+        for a in st["advisories"].values():
+            days.append(a["published_day"])
+            if a["exploited_day"] is not None:
+                days.append(a["exploited_day"])
+        deps = {}
+        for did, d in v2["deployments"].items():
+            nd = copy.deepcopy(d)
+            nd["base_criticality"] = d["criticality"]
+            nd["base_windows"] = list(d["windows"])
+            if d["last_scan_day"] is not None:
+                nd["scan_history"] = [{"day": d["last_scan_day"],
+                                        "packages": copy.deepcopy(d["packages"])}]
+                days.append(d["last_scan_day"])
+            else:
+                nd["scan_history"] = []
+            for ch in d["changes"]:
+                days.append(ch["day"])
+            deps[did] = nd
+        st["deployments"] = deps
+        st["exposures"] = copy.deepcopy(v2["exposures"])
+        hist = {}
+        for did, by_adv in v2["exposures"].items():
+            hist[did] = {}
+            for aid, e in by_adv.items():
+                hist[did][aid] = [{"opened_day": e["opened_day"],
+                                   "fix_by": e["fix_by"], "closed_day": None}]
+        st["exposure_history"] = hist
+        st["plans"] = copy.deepcopy(v2["plans"])
+        for p in st["plans"].values():
+            days.append(p["day"])
+        st["freezes"] = copy.deepcopy(v2["freezes"])
+        for lst in st["freezes"].values():
+            for f in lst:
+                days.append(f["day"])
+        st["idempotency"] = copy.deepcopy(v2["idempotency"])
+        st["asof_floor"] = max(days) if days else 0
+        return st
 
     def _convert_v1_state(self, v1):
         """Stage-1 state -> stage-2 state (every package plain)."""
@@ -1595,7 +2124,24 @@ class Service:
         return st
 
     # ------------------------------------------------------------ summary
-    def _summary(self):
+    def _summary(self, as_of=None):
+        if as_of is not None:
+            rows = self._historical_rows(as_of)
+            crit_cache = {}
+            risk = 0
+            overdue = 0
+            exploited_open = 0
+            for dep_id, aid, row, adv, fix_by, dep in rows:
+                if dep_id not in crit_cache:
+                    crit_cache[dep_id] = self._crit_windows_at(dep, as_of)[0]
+                if row["overdue"]:
+                    overdue += 1
+                if row["exploited"]:
+                    exploited_open += 1
+                risk += self.weight_on(crit_cache[dep_id], adv["severity"],
+                                       adv["exploited_day"], fix_by, as_of)
+            return {"day": as_of, "open_exposures": len(rows), "overdue": overdue,
+                    "exploited_open": exploited_open, "risk": risk}
         day = self.max_day()
         cache_key = (self._version, day)
         if self._summary_cache is not None and self._summary_cache[0] == cache_key:
@@ -1656,8 +2202,23 @@ class Service:
             if len(parts) != 2 or ID_RE.match(parts[0]) is None or ID_RE.match(parts[1]) is None:
                 raise e422()
             after = (parts[0], parts[1])
+        as_of = self._parse_as_of(query)
+        if as_of is not None:
+            rows = []
+            for dep_id, aid, row, adv, fix_by, dep in self._historical_rows(as_of):
+                if caller["kind"] == "team" and dep["team_id"] != caller["team_id"]:
+                    continue
+                if dep_filter is not None and dep_id != dep_filter:
+                    continue
+                if eco_filter is not None and row["ecosystem"] != eco_filter:
+                    continue
+                if after is not None and not ((dep_id, aid) > after):
+                    continue
+                rows.append(row)
+            return {"exposures": rows[:limit], "has_more": len(rows) > limit}
         page = []
         has_more = False
+        via_cache = {}
         if dep_filter is not None:
             dep_ids = [dep_filter] if dep_filter in st["exposures"] else []
         else:
@@ -1677,13 +2238,19 @@ class Service:
                 if len(page) >= limit:
                     has_more = True
                     break
-                page.append(self.exposure_obj(by_adv[aid], st["advisories"][aid]))
+                _exp = by_adv[aid]
+                _comp = pkey(_exp["ecosystem"], _exp["package"])
+                _vk = (dep_id, _comp)
+                if _vk not in via_cache:
+                    via_cache[_vk] = self.via_for(dep["packages"], _comp)
+                page.append(self.exposure_obj(_exp, st["advisories"][aid], via_cache[_vk]))
             if has_more:
                 break
         return {"exposures": page, "has_more": has_more}
 
     # --------------------------------------------------------------- plans
     def compute_plan(self, day, slots):
+        plan_deadline = time.monotonic() + 0.75
         st = self.state
         if slots == 0:
             return []
@@ -1701,7 +2268,8 @@ class Service:
             for cid, rel in vers.items():
                 entries.append({"cid": cid, "text": rel["text"],
                                 "key": ver_key(eco, rel["text"]),
-                                "yanked_day": rel["yanked_day"]})
+                                "yanked_day": rel["yanked_day"],
+                                "requires": rel.get("requires", [])})
             entries.sort(key=lambda e: e["key"])
             rel_sorted[comp] = {"entries": entries,
                                 "keys": [e["key"] for e in entries]}
@@ -1777,10 +2345,62 @@ class Service:
                 for idx in range(ci + 1, len(entries)):
                     if entries[idx]["yanked_day"] is not None:
                         continue
+                    if any(pkey(eco, rq["package"]) not in dep["packages"]
+                           for rq in entries[idx].get("requires", [])):
+                        continue
                     if any(ilo <= idx < ihi for ilo, ihi in merged):
                         continue
                     return entries[idx]["text"], entries[idx]["cid"]
             return None
+
+        def gen_candidates(dep, comp, ci, entry, open_list, horizon):
+            entries = entry["entries"]
+            keys = entry["keys"]
+            n = len(entries)
+            eco, _pkg = split_pkey(comp)
+            diff_val = [0] * (n + 2)
+            diff_cnt = [0] * (n + 2)
+            for adv, merged, fix_by in open_list:
+                w = 0
+                for t in range(day, day + horizon):
+                    w += self.weight_on(dep["criticality"], adv["severity"],
+                                        adv["exploited_day"], fix_by, t)
+                cur = ci + 1
+                for ilo, ihi in merged:
+                    if ihi <= cur:
+                        continue
+                    if ilo > cur:
+                        r_end = min(ilo, n)
+                        diff_val[cur] += w
+                        diff_val[r_end] -= w
+                        diff_cnt[cur] += 1
+                        diff_cnt[r_end] -= 1
+                    cur = max(cur, ihi)
+                    if cur >= n:
+                        break
+                if cur < n:
+                    diff_val[cur] += w
+                    diff_val[n] -= w
+                    diff_cnt[cur] += 1
+                    diff_cnt[n] -= 1
+            candidates = []
+            run_val = 0
+            run_cnt = 0
+            for j in range(n):
+                run_val += diff_val[j]
+                run_cnt += diff_cnt[j]
+                if j <= ci:
+                    continue
+                if entries[j]["yanked_day"] is not None:
+                    continue
+                if any(pkey(eco, rq["package"]) not in dep["packages"]
+                       for rq in entries[j]["requires"]):
+                    continue
+                if run_cnt > 0:
+                    candidates.append({"idx": j, "cid": entries[j]["cid"],
+                                       "text": entries[j]["text"],
+                                       "value": run_val, "count": run_cnt})
+            return candidates
 
         groups = []
         model_cache = {}
@@ -1811,45 +2431,7 @@ class Service:
                 if not open_list:
                     continue
                 model_cache[(dep_id, comp)] = (dep, cur_ver, ci, open_list)
-                diff_val = [0] * (n + 2)
-                diff_cnt = [0] * (n + 2)
-                for adv, merged, fix_by in open_list:
-                    w = 0
-                    for t in range(day, day + horizon):
-                        w += self.weight_on(dep["criticality"], adv["severity"],
-                                            adv["exploited_day"], fix_by, t)
-                    cur = ci + 1
-                    for ilo, ihi in merged:
-                        if ihi <= cur:
-                            continue
-                        if ilo > cur:
-                            r_end = min(ilo, n)
-                            diff_val[cur] += w
-                            diff_val[r_end] -= w
-                            diff_cnt[cur] += 1
-                            diff_cnt[r_end] -= 1
-                        cur = max(cur, ihi)
-                        if cur >= n:
-                            break
-                    if cur < n:
-                        diff_val[cur] += w
-                        diff_val[n] -= w
-                        diff_cnt[cur] += 1
-                        diff_cnt[n] -= 1
-                candidates = []
-                run_val = 0
-                run_cnt = 0
-                for j in range(n):
-                    run_val += diff_val[j]
-                    run_cnt += diff_cnt[j]
-                    if j <= ci:
-                        continue
-                    if entries[j]["yanked_day"] is not None:
-                        continue
-                    if run_cnt > 0:
-                        candidates.append({"idx": j, "cid": entries[j]["cid"],
-                                           "text": entries[j]["text"],
-                                           "value": run_val, "count": run_cnt})
+                candidates = gen_candidates(dep, comp, ci, entry, open_list, horizon)
                 if not candidates:
                     continue
                 best = max(candidates, key=lambda c: (c["value"], c["count"], -c["idx"]))
@@ -1894,6 +2476,48 @@ class Service:
         heapq.heapify(heap)
         assigned = {}
         used_slots = set()
+        dep_assign = {}
+
+        def rule3_ok(dep_id, add_map, base=None):
+            dep = st["deployments"][dep_id]
+            merged = dict(dep_assign.get(dep_id, {}) if base is None else base)
+            merged.update(add_map)
+            if not merged:
+                return True
+            runs = dict(dep["packages"])
+            runs.update(merged)
+            upgraded = set(merged.keys())
+            for comp in upgraded:
+                if comp not in runs:
+                    return False
+                for rcomp, rng in self.requires_of(comp, runs[comp]):
+                    reco, _rp = split_pkey(rcomp)
+                    if rcomp not in runs or not range_contains_eco(
+                            reco, ver_key(reco, runs[rcomp]), rng):
+                        return False
+            for comp, ver in runs.items():
+                for rcomp, rng in self.requires_of(comp, ver):
+                    if rcomp in upgraded:
+                        reco, _rp = split_pkey(rcomp)
+                        if rcomp not in runs or not range_contains_eco(
+                                reco, ver_key(reco, runs[rcomp]), rng):
+                            return False
+            return True
+
+        def register(gidx, cand, sk):
+            g = groups[gidx]
+            if not rule3_ok(g["deployment_id"], {g["comp"]: cand["text"]}):
+                return False
+            used_slots.add(sk)
+            dep_assign.setdefault(g["deployment_id"], {})[g["comp"]] = cand["text"]
+            assigned[gidx] = {
+                "deployment_id": g["deployment_id"], "ecosystem": g["ecosystem"],
+                "package": g["package"], "comp": g["comp"],
+                "version": cand["text"], "cid": cand["cid"],
+                "slot_key": sk, "value": cand["value"], "count": cand["count"],
+                "gidx": gidx,
+            }
+            return True
 
         def marginal(item):
             tv = 0
@@ -1920,14 +2544,7 @@ class Service:
         def select_plain(gidx):
             g = groups[gidx]
             cand = g["best_cand"]
-            sk = slot_key_for(gidx, g, cand)
-            used_slots.add(sk)
-            assigned[gidx] = {
-                "deployment_id": g["deployment_id"], "ecosystem": g["ecosystem"],
-                "package": g["package"], "comp": g["comp"],
-                "version": cand["text"], "cid": cand["cid"],
-                "slot_key": sk, "value": cand["value"], "count": cand["count"],
-            }
+            register(gidx, cand, slot_key_for(gidx, g, cand))
 
         def select_nonplain(item):
             sk = item["key"]
@@ -1938,12 +2555,8 @@ class Service:
                 g = groups[gidx]
                 if (val, cnt) != g["best"]:
                     continue
-                assigned[gidx] = {
-                    "deployment_id": g["deployment_id"], "ecosystem": g["ecosystem"],
-                    "package": g["package"], "comp": g["comp"],
-                    "version": item["text"], "cid": item["cid"],
-                    "slot_key": sk, "value": val, "count": cnt,
-                }
+                register(gidx, {"text": item["text"], "cid": item["cid"],
+                                "value": val, "count": cnt}, sk)
 
         while len(used_slots) < slots:
             plain_gidx = plain_order[plain_ptr] if plain_ptr < len(plain_order) else None
@@ -1969,9 +2582,11 @@ class Service:
             else:
                 select_nonplain(item)
 
-        # verify chosen upgrades really close a model-open exposure
+        # verify chosen upgrades really close a model-open exposure and
+        # keep the deployment's set rule-3 valid
         final = []
         used = set()
+        kept_assign = {}
         for gidx, a in assigned.items():
             dep, cur_ver, ci, open_list = model_cache[(a["deployment_id"], a["comp"])]
             eco = a["ecosystem"]
@@ -1980,21 +2595,26 @@ class Service:
                 not any(range_contains_eco(eco, vt, r) for r in adv["ranges"])
                 for adv, merged, fix_by in open_list
             )
-            if closes:
+            base = kept_assign.get(a["deployment_id"], {})
+            if closes and rule3_ok(a["deployment_id"], {a["comp"]: a["version"]}, base=base):
                 final.append(a)
                 used.add(a["slot_key"])
+                kept_assign.setdefault(a["deployment_id"], {})[a["comp"]] = a["version"]
             else:
                 repl = closing_candidate(a["comp"], ci, open_list, dep)
                 if repl is not None:
                     text, cid = repl
-                    g = groups[gidx]
-                    sk = slot_key_for(gidx, g, {"cid": cid})
-                    na = dict(a)
-                    na["version"] = text
-                    na["cid"] = cid
-                    na["slot_key"] = sk
-                    final.append(na)
-                    used.add(sk)
+                    if rule3_ok(a["deployment_id"], {a["comp"]: text}, base=base):
+                        g = groups[gidx]
+                        sk = slot_key_for(gidx, g, {"cid": cid})
+                        na = dict(a)
+                        na["version"] = text
+                        na["cid"] = cid
+                        na["slot_key"] = sk
+                        final.append(na)
+                        used.add(sk)
+                        kept_assign.setdefault(a["deployment_id"], {})[a["comp"]] = text
+        dep_assign = kept_assign
         assigned_keys = {(a["deployment_id"], a["comp"]) for a in final}
 
         # fill: zero-cost (already-used slot) assignments first, then spend
@@ -2010,7 +2630,13 @@ class Service:
                          if slot_key_for(gidx, g, c) in used]
                 if cands:
                     cands.sort(key=lambda c: (-c["value"], -c["count"], c["idx"]))
-                    zero.append((gidx, g, cands[0]))
+                    chosen_c = None
+                    for _c in cands:
+                        if rule3_ok(g["deployment_id"], {g["comp"]: _c["text"]}):
+                            chosen_c = _c
+                            break
+                    if chosen_c is not None:
+                        zero.append((gidx, g, chosen_c))
             zero.sort(key=lambda t: (-t[2]["value"], -t[2]["count"],
                                      t[1]["deployment_id"], t[1]["package"]))
             for gidx, g, cand in zero:
@@ -2022,6 +2648,7 @@ class Service:
                     "value": cand["value"], "count": cand["count"],
                 })
                 assigned_keys.add((g["deployment_id"], g["comp"]))
+                dep_assign.setdefault(g["deployment_id"], {})[g["comp"]] = cand["text"]
                 progress = True
             if len(used) >= slots:
                 break
@@ -2032,8 +2659,13 @@ class Service:
                     continue
                 cands = sorted(g["candidates"],
                                key=lambda c: (-c["value"], -c["count"], c["idx"]))
-                if cands:
-                    options.append((gidx, g, cands[0]))
+                chosen_c = None
+                for _c in cands:
+                    if rule3_ok(g["deployment_id"], {g["comp"]: _c["text"]}):
+                        chosen_c = _c
+                        break
+                if chosen_c is not None:
+                    options.append((gidx, g, chosen_c))
             if not options:
                 break
             options.sort(key=lambda t: (-t[2]["value"], -t[2]["count"],
@@ -2047,10 +2679,217 @@ class Service:
                 "slot_key": sk, "value": cand["value"], "count": cand["count"],
             })
             assigned_keys.add((g["deployment_id"], g["comp"]))
+            dep_assign.setdefault(g["deployment_id"], {})[g["comp"]] = cand["text"]
             used.add(sk)
             progress = True
             if not progress:
                 break
+        # --- set repair (rule 4): add rule-3-valid closing sets ---
+        class _SearchTimeout(Exception):
+            pass
+
+        def _slot_id(dep_id, comp, text):
+            eco, _pkg = split_pkey(comp)
+            if eco == "plain":
+                return ("plain", dep_id, comp)
+            return (eco, _pkg, cid_of(eco, text))
+
+        _cand_cache = {}
+
+        def _candidates_for(dep, comp):
+            _ck = (dep["deployment_id"], comp)
+            if _ck in _cand_cache:
+                return _cand_cache[_ck]
+            eco, _pkg = split_pkey(comp)
+            entry = rel_sorted.get(comp)
+            if entry is None or comp not in dep["packages"]:
+                _cand_cache[_ck] = []
+                return []
+            curt = ver_key(eco, dep["packages"][comp])
+            _res = [e for e in entry["entries"]
+                    if e["key"] > curt and e["yanked_day"] is None
+                    and all(pkey(eco, rq["package"]) in dep["packages"]
+                            for rq in e["requires"])]
+            _cand_cache[_ck] = _res
+            return _res
+
+        def _find_set(dep, target_comp, target_adv, max_cost, used_ids):
+            dep_id = dep["deployment_id"]
+            eco_t, _p = split_pkey(target_comp)
+            existing = dict(dep_assign.get(dep_id, {}))
+            cand_cache = {}
+
+            def cands_of(comp):
+                if comp not in cand_cache:
+                    cand_cache[comp] = _candidates_for(dep, comp)
+                return cand_cache[comp]
+
+            def applied(S):
+                runs = dict(dep["packages"])
+                runs.update(existing)
+                runs.update(S)
+                return runs
+
+            def violations(S):
+                runs = applied(S)
+                upgraded = set(existing) | set(S)
+                out = []
+                for comp in upgraded:
+                    for rcomp, rng in self.requires_of(comp, runs[comp]):
+                        reco, _rp = split_pkey(rcomp)
+                        if rcomp not in runs or not range_contains_eco(
+                                reco, ver_key(reco, runs[rcomp]), rng):
+                            out.append((comp, rcomp, rng))
+                for comp, ver in runs.items():
+                    for rcomp, rng in self.requires_of(comp, ver):
+                        if rcomp in upgraded:
+                            reco, _rp = split_pkey(rcomp)
+                            if rcomp not in runs or not range_contains_eco(
+                                    reco, ver_key(reco, runs[rcomp]), rng):
+                                out.append((comp, rcomp, rng))
+                return out
+
+            def closes_target(S):
+                runs = applied(S)
+                v = runs.get(target_comp)
+                return v is not None and not any(
+                    range_contains_eco(eco_t, ver_key(eco_t, v), r)
+                    for r in target_adv["ranges"])
+
+            def slot_cost(S):
+                return len({_slot_id(dep_id, c, t) for c, t in S.items()} - used_ids)
+
+            def fix_options(S, rq, td, rng, runs):
+                opts = []
+                eco_td, _tp = split_pkey(td)
+                if td not in existing and td in dep["packages"]:
+                    cur = S.get(td, dep["packages"][td])
+                    for e in cands_of(td):
+                        if e["text"] == cur:
+                            continue
+                        if range_contains_eco(eco_td, e["key"], rng):
+                            S2 = dict(S)
+                            S2[td] = e["text"]
+                            opts.append(S2)
+                if rq not in existing and rq in dep["packages"]:
+                    cur_r = S.get(rq, dep["packages"][rq])
+                    td_text = runs.get(td)
+                    for e in cands_of(rq):
+                        if e["text"] == cur_r:
+                            continue
+                        ok = True
+                        for rcomp2, rng2 in self.requires_of(rq, e["text"]):
+                            if rcomp2 == td:
+                                if td_text is None or not range_contains_eco(
+                                        eco_td, ver_key(eco_td, td_text), rng2):
+                                    ok = False
+                                break
+                        if ok:
+                            S2 = dict(S)
+                            S2[rq] = e["text"]
+                            opts.append(S2)
+                return opts
+
+            nodes = [0]
+            visited = set()
+
+            def dfs(S, limit):
+                nodes[0] += 1
+                if nodes[0] % 256 == 0 and time.monotonic() > plan_deadline:
+                    raise _SearchTimeout()
+                key = frozenset(S.items())
+                if key in visited:
+                    return None
+                visited.add(key)
+                if S and closes_target(S) and not violations(S):
+                    return dict(S)
+                if len(S) >= limit or slot_cost(S) > max_cost:
+                    return None
+                viols = violations(S)
+                runs = applied(S)
+                if not viols:
+                    if target_comp in existing or target_comp in S:
+                        return None
+                    for e in cands_of(target_comp):
+                        if any(range_contains_eco(eco_t, e["key"], r)
+                               for r in target_adv["ranges"]):
+                            continue
+                        S2 = dict(S)
+                        S2[target_comp] = e["text"]
+                        if slot_cost(S2) > max_cost:
+                            continue
+                        r = dfs(S2, limit)
+                        if r is not None:
+                            return r
+                    return None
+                best = None
+                for (rq, td, rng) in viols:
+                    opts = fix_options(S, rq, td, rng, runs)
+                    if not opts:
+                        return None
+                    if best is None or len(opts) < len(best):
+                        best = opts
+                for S2 in best:
+                    if slot_cost(S2) > max_cost:
+                        continue
+                    r = dfs(S2, limit)
+                    if r is not None:
+                        return r
+                return None
+
+            max_size = len([c for c in dep["packages"] if c not in existing])
+            for limit in range(1, max_size + 1):
+                visited = set()
+                r = dfs({}, limit)
+                if r is not None:
+                    return r
+            return None
+
+        while time.monotonic() < plan_deadline:
+            used_ids = {_slot_id(a["deployment_id"], a["comp"], a["version"]) for a in final}
+            remaining = slots - len(used_ids)
+            targets = []
+            for (dep_id, comp), (dep, cur_ver, ci, open_list) in model_cache.items():
+                eco, _pkg = split_pkey(comp)
+                applied_ver = dep_assign.get(dep_id, {}).get(comp, cur_ver)
+                for adv, merged, fix_by in open_list:
+                    if any(range_contains_eco(eco, ver_key(eco, applied_ver), r)
+                           for r in adv["ranges"]):
+                        w = self.weight_on(dep["criticality"], adv["severity"],
+                                           adv["exploited_day"], fix_by, day)
+                        targets.append((-w, dep_id, comp, adv))
+            targets.sort(key=lambda t: (t[0], t[1], t[3]["advisory_id"]))
+            if not targets:
+                break
+            found = None
+            timed_out = False
+            for _negw, dep_id, comp, adv in targets:
+                if comp in dep_assign.get(dep_id, {}):
+                    continue
+                if remaining == 0 and split_pkey(comp)[0] == "plain":
+                    continue
+                dep = st["deployments"][dep_id]
+                try:
+                    S = _find_set(dep, comp, adv, remaining, used_ids)
+                except _SearchTimeout:
+                    timed_out = True
+                    break
+                if S:
+                    found = (dep_id, S)
+                    break
+            if timed_out or found is None:
+                break
+            dep_id, S = found
+            for comp, text in S.items():
+                eco, pkg = split_pkey(comp)
+                final.append({
+                    "deployment_id": dep_id, "ecosystem": eco, "package": pkg,
+                    "comp": comp, "version": text, "cid": cid_of(eco, text),
+                    "slot_key": _slot_id(dep_id, comp, text), "value": 0, "count": 1,
+                })
+                dep_assign.setdefault(dep_id, {})[comp] = text
+                assigned_keys.add((dep_id, comp))
+
         return [
             {"deployment_id": a["deployment_id"], "ecosystem": a["ecosystem"],
              "package": a["package"], "version": a["version"]}
