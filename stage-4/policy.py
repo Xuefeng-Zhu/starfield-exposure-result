@@ -17,6 +17,8 @@ def targets(state, package, all_versions=False):
     versions = [releases[n] for n in numbers]
     changes = defaultdict(list)
     for aid, adv in advisories.items():
+        if adv.get("withdrawn_day") is not None:
+            continue
         for span in adv["ranges"]:
             lo, hi = span["introduced"], span["fixed"]
             begin = 0 if lo is None else bisect_left(numbers, version(eco, lo))
@@ -53,7 +55,8 @@ def validate_plan(state, day, slots, upgrades):
     frozen = frozen_on(state, day)
     # A validated list contains only records of strings. Exact list equality
     # is sufficient when no planning inputs except the calendar have changed.
-    cache_key = ("verified", day % 7)
+    cache_key = ("verified", day % 7, sum(t <= day for t in state.transitions)
+                 if state.history.acceptances else 0)
     if state.plan_cache.get(cache_key) == (slots, frozen, upgrades):
         return
     selected = defaultdict(dict)
@@ -93,6 +96,7 @@ def validate_plan(state, day, slots, upgrades):
             continue
         # Any legal additional closing set contains a target for at least
         # one still-open pair. Check feasibility without reranking the fleet.
+        accepted = state.history.accepted(d, day, state.risk.bit)
         for p, dates in state.risk.deadlines.get(d, {}).items():
             if p in fixed:
                 continue
@@ -101,6 +105,7 @@ def validate_plan(state, day, slots, upgrades):
             active = 0
             for mask in dates.values():
                 active |= mask
+            active &= ~accepted
             choices = [n for n, mask in options[p] if n > running[p] and active & ~mask]
             if choices:
                 if constraints is None:
@@ -137,6 +142,7 @@ def select(state, day, slots, constrained=False):
         # A missed slot is more costly if the next window is far away.
         wait = min((w - day - 1) % 7 + 1 for w in row["windows"])
         priority = row["criticality"] * (10 + wait)
+        accepted = state.history.accepted(d, day, risk.bit)
         for package, dates in risk.deadlines.get(d, {}).items():
             eco, name = package
             running = version(eco, state.inventory[d][package])
@@ -151,7 +157,10 @@ def select(state, day, slots, constrained=False):
                     late |= mask
                 elif due < day + 5:
                     soon |= mask
-            key = package, running, active, late, soon
+            active &= ~accepted
+            if not active:
+                continue
+            key = package, running, active, late, soon, accepted
             if key not in cache:
                 current = risk.weight(active)
                 ranked = []
@@ -161,6 +170,8 @@ def select(state, day, slots, constrained=False):
                     # Newly opened exposures pay the ordinary weight. Retained
                     # ones keep overdue and near-deadline priority.
                     closed = active & ~affected
+                    if affected & accepted:
+                        cost = risk.weight(affected & ~accepted)
                     gain = (current - cost + 4 * risk.weight(late & closed)
                             + 2 * risk.weight(soon & closed))
                     choice = (gain, version(eco, v), v)
