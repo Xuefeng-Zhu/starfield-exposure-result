@@ -1,5 +1,6 @@
 """HTTP routing and authentication. Request data never enters access logs."""
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 import os
 import sys
 from urllib.parse import unquote, parse_qsl
@@ -8,6 +9,7 @@ from fleet import Fleet
 from journal import Journal, restore, allowed, header
 from schema import Problem, encode, parse, require, reset, secret, validate
 
+DASHBOARD = Path(__file__).with_name("dashboard.html").read_bytes()
 READERS = {"summary": ("ops",), "advisories": ("ops",),
            "deployments": ("team", "ops"), "exposures": ("team", "ops")}
 
@@ -56,6 +58,8 @@ class Handler(BaseHTTPRequestHandler):
         path = unquote(path)
         write = self.command == "POST"
         store = self.server.store
+        if not write and path == "/dashboard":
+            return 200, DASHBOARD
         if not write and path == "/health":
             return 200, b'{"status":"ok"}'
         if write and path == "/_test/reset":
@@ -112,7 +116,9 @@ class Handler(BaseHTTPRequestHandler):
             status, payload = 422, encode(Problem().body)
         self.send_response(status)
         if payload:
-            self.send_header("Content-Type", "application/json")
+            content = "text/html; charset=utf-8" if payload is DASHBOARD else "application/json"
+            self.send_header("Content-Type", content)
+            self.send_header("Cache-Control", "no-store")
         self.send_header("Content-Length", str(len(payload)))
         self.end_headers()
         if payload:
