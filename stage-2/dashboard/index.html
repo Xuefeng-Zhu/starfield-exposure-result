@@ -1,0 +1,72 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Exposure · Operations dashboard</title>
+  <link rel="stylesheet" href="/dashboard.css">
+  <script src="/dashboard.js" defer></script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="wrap topbar-inner">
+      <span class="mark" aria-hidden="true"><i></i><i></i><i></i></span>
+      <span class="wordmark">Exposure</span>
+      <span class="area">Operations</span>
+    </div>
+  </header>
+  <main class="wrap">
+    <div class="heading">
+      <h1>Fleet overview</h1>
+      <p>Monitor open advisories across your deployments.</p>
+    </div>
+    <section class="credentials" aria-label="Dashboard access">
+      <form id="credentials">
+        <div class="token-field">
+          <label for="token">Operations token</label>
+          <input data-testid="dashboard-token" id="token" type="password" autocomplete="off" spellcheck="false"
+                 placeholder="Enter token">
+        </div>
+        <button data-testid="dashboard-open" type="submit">Open dashboard</button>
+        <button data-testid="dashboard-refresh" type="button" class="secondary" disabled>Refresh</button>
+      </form>
+      <p data-testid="dashboard-error" id="auth-error" class="notice danger" role="alert" hidden>
+        Enter a valid operations token to view the fleet.
+      </p>
+      <p data-testid="dashboard-load-error" id="load-error" class="notice danger" role="alert" hidden>
+        The fleet could not be loaded. Try refreshing or opening the dashboard again.
+      </p>
+      <p id="loading" class="notice loading" role="status" hidden>Loading fleet…</p>
+    </section>
+    <section id="fleet" aria-label="Fleet data" hidden>
+      <dl class="metrics">
+        <div><dt>Day</dt><dd data-testid="summary-day"></dd></div>
+        <div><dt>Open exposures</dt><dd data-testid="summary-open-exposures"></dd></div>
+        <div class="overdue"><dt>Overdue</dt><dd data-testid="summary-overdue"></dd></div>
+        <div class="exploited"><dt>Exploited open</dt><dd data-testid="summary-exploited-open"></dd></div>
+        <div class="risk"><dt>Total risk</dt><dd data-testid="summary-risk"></dd></div>
+      </dl>
+      <section class="exposures-panel" aria-labelledby="exposure-heading">
+        <div class="exposures-heading">
+          <h2 id="exposure-heading">Open exposures</h2>
+          <div class="filter">
+            <label for="ecosystem">Ecosystem</label>
+            <select data-testid="exposures-ecosystem" id="ecosystem">
+              <option value="">All ecosystems</option>
+              <option value="plain">plain</option>
+              <option value="wren">wren</option>
+              <option value="heron">heron</option>
+              <option value="crane">crane</option>
+            </select>
+          </div>
+        </div>
+        <div class="columns" aria-hidden="true">
+          <span>Package / Deployment / Advisory</span><span>Version</span><span>Fix by day</span><span>Status</span>
+        </div>
+        <ul data-testid="exposures" id="exposures" aria-label="Open exposure records"></ul>
+        <p id="empty" class="empty" role="status" hidden></p>
+      </section>
+    </section>
+  </main>
+</body>
+</html>

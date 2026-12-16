@@ -1,0 +1,11 @@
+**
+!Dockerfile
+!validation.py
+!versions.py
+!fleet.py
+!journal.py
+!service.py
+!policy.py
+!server.py
+!dashboard/
+!dashboard/**
