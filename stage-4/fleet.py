@@ -33,6 +33,7 @@ class Fleet:
         self.running = {}
         self.open = {}  # deployment -> advisory -> (opened, deadline)
         self.planned = set()
+        self.last_targets = {}
         self.replies = {}
         self.timeline = Timeline()
         self.floor = 0

@@ -29,13 +29,15 @@ def excluded(package, running, cache):
 
 class Targets:
     """Score all releases with a sweep of the advisory boundaries."""
-    def __init__(self, package, weights):
+    def __init__(self, package, weights, ignored):
         self.versions = list(package.coverage)
         self.index = {v: i for i, v in enumerate(self.versions)}
         self.spans = package.spans
         self.weights = weights
         change = [0] * (len(self.versions) + 1)
         for aid, spans in self.spans.items():
+            if aid in ignored:
+                continue
             for left, right in spans:
                 change[left] += weights[aid]
                 change[right] -= weights[aid]
@@ -89,19 +91,24 @@ def upgrades(fleet, day, slots):
         if not fleet.windowed(did, day):
             continue
         wait = min((w - day) % 7 or 7 for w in windows)
+        accepted = fleet.timeline.accepted(did, day)
         for name, v in fleet.running[did].items():
             package = fleet.catalog[name]
             held = package.coverage[v]
+            ignored = frozenset(accepted.keys() & package.ranges.keys()) if accepted else frozenset()
+            if ignored:
+                held = held - ignored
             if not held:
                 continue
-            if name not in options:
-                options[name] = Targets(package, weights)
+            group_key = name, ignored
+            if group_key not in options:
+                options[group_key] = Targets(package, weights, ignored)
             deadlines = fleet.open[did]
             blocked = excluded(package, fleet.running[did], exclusions)
-            key = name, v, blocked, wait, tuple(deadlines[a][1] for a in held)
+            key = group_key, v, blocked, wait, tuple(deadlines[a][1] for a in held)
             if key not in choices:
-                choices[key] = options[name].evaluate(v, held, deadlines, day, wait,
-                                                      fleet.dependencies, blocked)
+                choices[key] = options[group_key].evaluate(
+                    v, held, deadlines, day, wait, fleet.dependencies, blocked)
             choice = choices[key]
             if fleet.dependencies:
                 if choice:
@@ -163,30 +170,39 @@ def restore_plan(fleet, day, slots, groups):
             if fleet.dependencies:
                 moved.setdefault(did, {})[name] = target
             charged.add(slot_id(did, name, target))
-            rows.append(dict(deployment_id=did, ecosystem=eco, package=package, version=target))
+            # Stored responses are immutable. Daily retries can share identical
+            # upgrade records even when the team never installed the upgrade.
+            row = fleet.last_targets.get((did, name))
+            if row is None or row["version"] != target:
+                row = dict(deployment_id=did, ecosystem=eco, package=package, version=target)
+                fleet.last_targets[did, name] = row
+            rows.append(row)
     require(len(charged) <= slots)
     if fleet.dependencies:
-        validate_joint(fleet, moved, eligible, slots - len(charged))
+        validate_joint(fleet, moved, eligible, slots - len(charged), day)
     elif len(charged) < slots:
-        check_remaining(fleet, eligible, used)
+        check_remaining(fleet, eligible, used, day)
     return rows
 
 
-def check_remaining(fleet, eligible, used):
+def check_remaining(fleet, eligible, used, day):
     checked = set()
     for did, running in fleet.running.items():
         if did not in eligible:
             continue
+        accepted = fleet.timeline.accepted(did, day)
         for name, v in running.items():
-            if (did, name) in used or (name, v) in checked:
-                continue
             package = fleet.catalog[name]
             held = package.coverage[v]
+            if accepted:
+                held = held - accepted.keys()
+            if (did, name) in used or (name, v, held) in checked:
+                continue
             if held:
                 current = version(name[0], v)
                 require(all(w in package.yanked or version(name[0], w) <= current
                             or held <= affected for w, affected in package.coverage.items()))
-            checked.add((name, v))
+            checked.add((name, v, held))
 
 
 class Selection:
@@ -276,11 +292,16 @@ def joint(fleet, candidates, slots):
     return sorted(plan.rows, key=itemgetter("ecosystem", "package", "version"))
 
 
-def validate_joint(fleet, moved, eligible, remaining):
+def validate_joint(fleet, moved, eligible, remaining, day):
     """Recheck saved upgrades without recalculating which policy scored highest."""
+    checked = set()
     for did, changes in moved.items():
         running = fleet.running[did]
         final = running | changes
+        identity = tuple(final.items()), tuple(changes)
+        if identity in checked:
+            continue
+        checked.add(identity)
         for name, v in final.items():
             for dep, (lo, hi) in fleet.catalog[name].needs[v].items():
                 if name in changes or dep in changes:
@@ -293,11 +314,14 @@ def validate_joint(fleet, moved, eligible, remaining):
     selection = None
     exclusions = {}
     for did in eligible:
+        accepted = fleet.timeline.accepted(did, day)
         for p, current in fleet.running[did].items():
             if p in moved.get(did, {}):
                 continue
             package = fleet.catalog[p]
             held = package.coverage[current]
+            if accepted:
+                held = held - accepted.keys()
             if not held:
                 continue
             if selection is None:
