@@ -195,7 +195,7 @@ def check_remaining(fleet, eligible, used, day):
             package = fleet.catalog[name]
             held = package.coverage[v]
             if accepted:
-                held = held - accepted.keys()
+                held = held.difference(accepted)
             if (did, name) in used or (name, v, held) in checked:
                 continue
             if held:
@@ -321,7 +321,7 @@ def validate_joint(fleet, moved, eligible, remaining, day):
             package = fleet.catalog[p]
             held = package.coverage[current]
             if accepted:
-                held = held - accepted.keys()
+                held = held.difference(accepted)
             if not held:
                 continue
             if selection is None:

@@ -42,13 +42,13 @@ class History:
 
 def export(blocks):
     packed = b"".join(blocks)
-    return {"format": "exposure-3", "sha256": hashlib.sha256(packed).hexdigest(),
+    return {"format": "exposure-4", "sha256": hashlib.sha256(packed).hexdigest(),
             "events": base64.b64encode(packed).decode("ascii")}
 
 
 def unpack(doc):
     fields(doc, ("format", "sha256", "events"))
-    require(doc["format"] in ("exposure-1", "exposure-2", "exposure-3") and type(doc["events"]) is str)
+    require(doc["format"] in ("exposure-1", "exposure-2", "exposure-3", "exposure-4") and type(doc["events"]) is str)
     try:
         packed = base64.b64decode(doc["events"], validate=True)
         require(hashlib.sha256(packed).hexdigest() == doc["sha256"])
@@ -63,9 +63,9 @@ def unpack(doc):
         raise Failure() from None
 
 
-def header(initial, legacy=0, previous=0):
-    # A stage-2 export may itself start with events imported from stage 1.
-    return encode({"initial": initial, "legacy": legacy, "previous": previous})
+def header(initial, legacy=0, previous=0, third=0):
+    # Prefix lengths retain the original response contracts and migration floors.
+    return encode({"initial": initial, "legacy": legacy, "previous": previous, "third": third})
 
 
 def legacy_plan(path, body, plan):
@@ -90,12 +90,15 @@ def old_record(value):
 
 def replay(events):
     info = decode(next(events, b""))
-    fields(info, ("initial", "legacy", "previous"))
+    fields(info, ("initial", "legacy", "previous", "third"))
+    third = info["third"]
+    number(third)
     previous = info["previous"]
     number(previous)
     initial, legacy = info["initial"], info["legacy"]
     number(legacy)
     require(not previous or previous >= legacy)
+    require(not third or third >= max(previous, legacy))
     if initial is not None:
         reset(initial)
     fleet = Fleet(initial)
@@ -104,12 +107,21 @@ def replay(events):
         require(type(row) is list and len(row) == 5)
         who, key, path, body, plan = row
         require(type(who) is str and who in fleet.tokens and type(path) is str)
+        migrated = bool(third or previous or legacy)
+        if migrated:
+            require(type(body) is dict and "since" not in body)
+            require(path != "/acceptances" and not path.endswith(("/amendments", "/withdrawal")))
         if previous or legacy:
-            require(type(body) is dict and "requires" not in body)
+            require("requires" not in body)
         if legacy:
             plan = legacy_plan(path, body, plan)
-        response, fresh = fleet.submit(who, key, path, body, plan)
+        response, fresh = fleet.submit(who, key, path, body, plan, legacy=migrated)
         require(fresh and (plan is not None) == ("plan" in response[1]))
+        if migrated and "advisory" in response[1]:
+            # The live advisory includes the new fields, old replies do not.
+            advisory = response[1]["advisory"].copy()
+            del advisory["amended_day"], advisory["withdrawn_day"]
+            response[1]["advisory"] = advisory
         if legacy:
             status, data = response
             fleet.replies[who, key] = path, body, (status, old_record(data))
@@ -121,7 +133,11 @@ def replay(events):
             previous -= 1
             if previous == 0:
                 fleet.floor = fleet.day
-    require(legacy == previous == 0)
+        if third:
+            third -= 1
+            if third == 0:
+                fleet.source_day = fleet.day
+    require(legacy == previous == third == 0)
     return fleet
 
 
@@ -201,6 +217,10 @@ class Store:
                 old = decode(events[0])
                 fields(old, ("initial", "legacy"))
                 events[0] = header(old["initial"], old["legacy"], len(events) - 1)
+            elif doc["format"] == "exposure-3":
+                old = decode(events[0])
+                fields(old, ("initial", "legacy", "previous"))
+                events[0] = header(old["initial"], old["legacy"], old["previous"], len(events) - 1)
             fleet = replay(iter(events))
         except Failure:
             raise Failure() from None
