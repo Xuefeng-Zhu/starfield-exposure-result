@@ -1,0 +1,16 @@
+**
+!Dockerfile
+!validation.py
+!versions.py
+!dependencies.py
+!history.py
+!temporal.py
+!retroactive.py
+!fleet.py
+!journal.py
+!service.py
+!policy.py
+!planner.py
+!server.py
+!dashboard/
+!dashboard/**
