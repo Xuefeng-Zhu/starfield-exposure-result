@@ -3,8 +3,8 @@ from bisect import bisect_right
 from operator import itemgetter
 
 from catalog import Package
-from timeline import Timeline, View
-from versions import ECOSYSTEMS, key
+from timeline import Timeline, View, covers
+from versions import ECOSYSTEMS, key, version
 from contract import Failure, ID, require, route, mutation
 from planner import upgrades, restore_plan
 
@@ -17,14 +17,6 @@ def conflict(if_true, code):
 def found(ok):
     if not ok:
         raise Failure(404, "not_found")
-
-
-def allowance(severity):
-    if severity >= 90:
-        return 7
-    if severity >= 70:
-        return 30
-    return 90 if severity >= 40 else 180
 
 
 class Fleet:
@@ -44,6 +36,7 @@ class Fleet:
         self.replies = {}
         self.timeline = Timeline()
         self.floor = 0
+        self.source_day = 0
         if initial is not None:
             for role in ("feed", "scanner", "ops"):
                 self.rotate(role, initial[role + "_token"])
@@ -103,11 +96,12 @@ class Fleet:
             return uid in self.advisories
         return self.visible(who, uid)
 
-    def submit(self, who, key, path, body, recorded=None):
+    def submit(self, who, key, path, body, recorded=None, legacy=False):
         op, uid = route("POST", path, who.partition("/")[0])
         exists = self.exists(op, uid, who)
         try:
-            mutation(op, body, key)
+            eco = self.advisories[uid]["ecosystem"] if op == "amendments" and exists else None
+            mutation(op, body, key, eco)
         except Failure:
             # A missing path ID takes precedence over an invalid body or key.
             found(exists)
@@ -121,9 +115,12 @@ class Fleet:
         try:
             # Persist the refusal too. A feed can publish this ID before retry.
             found(exists)
-            conflict(body["day"] < self.day, "stale_time")
+            earliest = self.day
+            if op == "scans" and not legacy:
+                earliest = max(self.day - 14, self.source_day)
+            conflict(body["day"] < earliest, "stale_time")
             response = self.apply(op, uid, body, recorded, who)
-            self.day = body["day"]
+            self.day = max(self.day, body["day"])
         except Failure as exc:
             response = exc.response()
         self.replies[index] = path, body, response
@@ -162,24 +159,33 @@ class Fleet:
         if op == "advisories":
             aid, name = b["advisory_id"], key(b)
             conflict(aid in self.advisories, "already_exists")
-            a = dict(b, ecosystem=name[0], published_day=day, exploited_day=None)
+            a = dict(b, ecosystem=name[0], published_day=day, exploited_day=None,
+                     amended_day=None, withdrawn_day=None)
             del a["day"]
-            self.advisories[aid] = a
-            package = self.catalog.setdefault(name, Package(name[0]))
-            package.advise(aid, b["ranges"])
-            bit = self.timeline.publish(aid, a)
-            due = day + allowance(a["severity"])
-            for did, versions in self.running.items():
-                if name in versions and aid in package.coverage[versions[name]]:
-                    self.open[did][aid] = day, due
-                    self.timeline.edit(did, day).add(bit, due)
+            self.revise(day, a)
             return 201, {"advisory": a}
-        if op == "exploited":
+        if op in ("amendments", "withdrawal", "exploited"):
             a = self.advisories[uid]
-            conflict(a["exploited_day"] is not None, "already_exploited")
-            self.advisories[uid] = dict(a, exploited_day=day)
-            self.timeline.flag(uid, day)
+            conflict(a["withdrawn_day"] is not None, "withdrawn")
+            if op == "exploited":
+                since = b.get("since", day)
+                conflict(since < a["published_day"], "before_publication")
+                conflict(a["exploited_day"] is not None, "already_exploited")
+                self.advisories[uid] = dict(a, exploited_day=since)
+                self.timeline.flag(uid, day, since)
+            elif op == "amendments":
+                self.revise(day, dict(a, amended_day=day, severity=b.get("severity", a["severity"]),
+                                      ranges=b.get("ranges", a["ranges"])))
+            else:
+                self.revise(day, dict(a, withdrawn_day=day))
             return 200, {"advisory": self.advisories[uid]}
+        if op == "acceptances":
+            did, aid = b["deployment_id"], b["advisory_id"]
+            found(self.visible(who, did))
+            conflict(aid not in self.open[did], "not_exposed")
+            self.timeline.accept(did, aid, day, b["until"])
+            return 201, {"acceptance": {"deployment_id": did, "advisory_id": aid,
+                                        "from": day, "until": b["until"]}}
         if op == "plans":
             conflict(day in self.planned, "already_planned")
             if recorded is None:
@@ -189,6 +195,7 @@ class Fleet:
             plan = dict(b, upgrades=recorded)
             self.planned.add(day)
             return 201, {"plan": plan}
+        moment = day, len(self.replies)
         previous = self.deployments[uid]
         if op == "scans":
             spellings = {key(p): p["version"] for p in b["packages"]}
@@ -197,16 +204,47 @@ class Fleet:
                 package = self.catalog.get(name)
                 versions[name] = package.released(v) if package else None
                 conflict(versions[name] is None, "unknown_release")
-            self.scan(uid, versions, day)
-            self.timeline.edit(uid, day).inventory = None
             packages = [dict(ecosystem=eco, package=p, version=v)
                         for (eco, p), v in sorted(spellings.items())]
+            self.timeline.remember(uid, moment, "scan", (versions, packages))
+            if day < self.day:
+                self.timeline.correct(self, uid, moment)
+                return 200, {"deployment": self.deployments[uid]}
+            self.scan(uid, versions, day)
+            self.timeline.edit(uid, day).inventory = None
             record = dict(previous, last_scan_day=day, packages=packages)
         else:
-            record = dict(previous, **{k: v for k, v in b.items() if k != "day"})
+            changes = {k: v for k, v in b.items() if k != "day"}
+            self.timeline.remember(uid, moment, "settings", changes)
+            record = dict(previous, **changes)
         self.deployments[uid] = record
         self.timeline.edit(uid, day).record = record
         return 200, {"deployment": record}
+
+    def revise(self, day, advisory):
+        aid, name = advisory["advisory_id"], key(advisory)
+        self.advisories[aid] = advisory
+        ranges = self.timeline.revise((day, len(self.replies)), advisory)
+        self.catalog.setdefault(name, Package(name[0])).advise(aid, ranges)
+        _, bounds, delay = self.timeline.revisions[aid][-1]
+        for did, versions in self.running.items():
+            if name in versions:
+                self.revise_one(did, aid, name, bounds, delay, day)
+
+    def revise_one(self, did, aid, name, bounds, delay, day):
+        installed = self.running[did].get(name)
+        if installed is None:
+            return
+        held = self.open[did]
+        bit = self.timeline.bits[aid]
+        opened = day
+        if aid in held:
+            opened, due = held.pop(aid)
+            self.timeline.edit(did, day).remove(bit, due)
+        if covers(bounds, version(name[0], installed)):
+            due = opened + delay
+            held[aid] = opened, due
+            self.timeline.edit(did, day).add(bit, due)
 
     def scan(self, did, versions, day):
         view = self.timeline.edit(did, day)
@@ -221,7 +259,7 @@ class Fleet:
             for aid in old - new:
                 view.remove(self.timeline.bits[aid], held.pop(aid)[1])
             for aid in new - old:
-                due = day + allowance(self.advisories[aid]["severity"])
+                due = day + self.timeline.revisions[aid][-1][2]
                 held[aid] = day, due
                 view.add(self.timeline.bits[aid], due)
         self.running[did] = versions
@@ -235,13 +273,23 @@ class Fleet:
         require(self.floor <= day <= self.day)
         return day
 
+    def dates(self, query):
+        day = self.as_of(query)
+        if "known" not in query:
+            return day, self.day
+        values = query["known"]
+        require("as_of" in query and len(values) == 1 and values[0].isascii() and values[0].isdecimal())
+        known = int(values[0])
+        require(max(day, self.source_day) <= known <= self.day)
+        return day, known
+
     def read(self, op, uid, who, query):
         if op == "deployment":
             return {"deployment": self.timeline.at(uid, self.as_of(query)).record}
         if op == "advisory":
             return {"advisory": self.advisories[uid]}
         if op == "summary":
-            return self.timeline.summary(self.as_of(query))
+            return self.timeline.summary(*self.dates(query))
         return self.page(who, query)
 
     def page(self, who, query):
@@ -258,18 +306,21 @@ class Fleet:
         if "after" in query:
             after = tuple(query["after"][0].split("/"))
             require(len(after) == 2 and all(ID.fullmatch(x) for x in after))
-        day = self.as_of(query)
+        day, known = self.dates(query)
         history = self.timeline
+        flags = history.flagged(day, known)
+        cutoff = (day, len(self.replies))
         mask = history.ecosystems.get(eco, 0) if eco else -1
         rows = []
         for did in ([only] if only else self.deployments):
             if did < after[0] or not self.visible(who, did):
                 continue
-            view = history.at(did, day)
+            view = history.at(did, day, known)
             matches = view.held & mask
             if not matches:
                 continue
             versions, via = view.inventory_at(self.catalog)
+            accepted = history.accepted(did, day)
             for aid in history.ordered:
                 bit = history.bits[aid]
                 if not bit & matches or (did, aid) <= after:
@@ -279,10 +330,10 @@ class Fleet:
                 a = self.advisories[aid]
                 due = next(d for d, bits in view.due.items() if bits & bit)
                 name = key(a)
-                flagged = a["exploited_day"]
+                end = accepted.get(aid)
                 rows.append(dict(deployment_id=did, advisory_id=aid,
                                  ecosystem=name[0], package=name[1], via=via[name],
-                                 version=versions[name], opened_day=due - allowance(a["severity"]),
-                                 fix_by=due, exploited=flagged is not None and flagged <= day,
-                                 overdue=day > due))
+                                 version=versions[name], opened_day=due - history.revision(aid, cutoff)[2],
+                                 fix_by=due, exploited=bool(bit & flags),
+                                 overdue=end is None and day > due, accepted_until=end))
         return {"exposures": rows, "has_more": False}
