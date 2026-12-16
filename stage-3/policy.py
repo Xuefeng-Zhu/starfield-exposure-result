@@ -2,7 +2,8 @@
 from bisect import bisect_left
 from collections import defaultdict
 
-from bundles import compatible_plan, broken
+from bundles import Constraints, compatible_plan, broken
+from schema import require, valid_version
 from versions import version
 
 
@@ -41,12 +42,78 @@ def targets(state, package, all_versions=False):
     return full if all_versions else [(v, affected) for affected, v in choices.items()]
 
 
+def frozen_on(state, day):
+    return frozenset(d for d, intervals in state.frozen.items()
+                     if any(lo <= day <= hi for lo, hi in intervals))
+
+
+def validate_plan(state, day, slots, upgrades):
+    """Verify decisions in the journal against the state just before the plan."""
+    require(type(upgrades) is list)
+    frozen = frozen_on(state, day)
+    # A validated list contains only records of strings. Exact list equality
+    # is sufficient when no planning inputs except the calendar have changed.
+    cache_key = ("verified", day % 7)
+    if state.plan_cache.get(cache_key) == (slots, frozen, upgrades):
+        return
+    selected = defaultdict(dict)
+    paid = set()
+    remaining = slots
+    for item in upgrades:
+        require(type(item) is dict and item.keys() == {
+            "deployment_id", "ecosystem", "package", "version"})
+        d = item["deployment_id"]
+        p = item["ecosystem"], item["package"]
+        require(type(d) is str and type(p[0]) is str and type(p[1]) is str)
+        require(d in state.deployments and day % 7 in state.deployments[d]["windows"]
+                and d not in frozen and p in state.inventory[d] and p not in selected[d])
+        n = valid_version(p[0], item["version"])
+        require(n > version(p[0], state.inventory[d][p])
+                and state.releases[p].get(n) == item["version"]
+                and n not in state.yanked.get(p, ()))
+        if p[0] == "plain":
+            remaining -= 1
+        else:
+            paid.add((p, n))
+        selected[d][p] = n
+    remaining -= len(paid)
+    require(remaining >= 0)
+
+    constraints = None
+    options = {}
+    for d, row in state.deployments.items():
+        if day % 7 not in row["windows"] or d in frozen:
+            continue
+        fixed = selected.get(d, {})
+        if not fixed and not remaining:
+            continue
+        running = {p: version(p[0], v) for p, v in state.inventory[d].items()}
+        require(broken(state.needs, running, fixed) is None)
+        if not remaining:
+            continue
+        # Any legal additional closing set contains a target for at least
+        # one still-open pair. Check feasibility without reranking the fleet.
+        for p, dates in state.risk.deadlines.get(d, {}).items():
+            if p in fixed:
+                continue
+            if p not in options:
+                options[p] = [(version(p[0], v), mask) for v, mask in targets(state, p, True)]
+            active = 0
+            for mask in dates.values():
+                active |= mask
+            choices = [n for n, mask in options[p] if n > running[p] and active & ~mask]
+            if choices:
+                if constraints is None:
+                    constraints = Constraints(state)
+                require(not constraints.solve(running, fixed, p, choices, paid, remaining))
+    state.plan_cache[cache_key] = slots, frozen, upgrades
+
+
 def plan(state, day, slots):
     # Priority changes only when a window, freeze or deadline boundary
     # passes. Keep one result per weekday between relevant fleet changes.
     weekday = day % 7
-    frozen = frozenset(d for d, intervals in state.frozen.items()
-                       if any(lo <= day <= hi for lo, hi in intervals))
+    frozen = frozen_on(state, day)
     signature = slots, frozen, sum(t <= day for t in state.transitions)
     cached = state.plan_cache.get(weekday)
     if cached is None or cached[0] != signature:

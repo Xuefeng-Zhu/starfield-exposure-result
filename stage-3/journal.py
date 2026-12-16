@@ -131,6 +131,7 @@ def replay(raw):
         if index + 1 == previous:
             fleet.history.floor = fleet.day
         require(fresh)
+    fleet.plan_cache.clear()
     return fleet
 
 

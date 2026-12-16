@@ -1,11 +1,10 @@
 """Current projections of the reset and the durable stream of writes."""
 from collections import defaultdict
-import json
 
 from history import History, origins
-from policy import plan
+from policy import plan, validate_plan
 from risk import Risk
-from schema import Problem, require, ID, encode, bounds
+from schema import Problem, require, ID, encode, bounds, parse, fields, number
 from versions import ECOSYSTEMS, key, named, version
 
 
@@ -204,15 +203,16 @@ class Fleet:
         return answer, True
 
     def restore_plan(self, key, body, reply):
-        document = json.loads(reply)
+        document = parse(reply)
         day = body["day"]
         identity = "ops", key
         require(identity not in self.replies and day >= self.day and day not in self.plans)
-        require(type(document) is dict and document.keys() == {"plan"})
+        fields(document, "plan")
         saved = document["plan"]
-        require(type(saved) is dict and saved.keys() == {"day", "slots", "upgrades"})
-        require(saved["day"] == day and saved["slots"] == body["slots"])
-        require(isinstance(saved["upgrades"], list))
+        fields(saved, "day slots upgrades")
+        number(saved["day"], day, day)
+        number(saved["slots"], body["slots"], body["slots"])
+        validate_plan(self, day, body["slots"], saved["upgrades"])
         self.plans.add(day)
         self.day = day
         self.summary_cache = None
