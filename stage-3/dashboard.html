@@ -1,0 +1,203 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Exposure · Fleet overview</title>
+<style>
+:root{font:15px/1.45 system-ui,sans-serif;color:#182a38;background:#f3f6f8;--sub:#536674;--line:#dce3e8;--teal:#006d65}
+*{box-sizing:border-box}
+[hidden]{display:none!important}
+body,h1,h2,p{margin:0}
+header{background:#122a36;color:white}
+nav,main{width:min(1160px,92%);margin:auto}
+nav,.brand,form,.bar,.heading,button,.filters{display:flex;align-items:center}
+nav,.bar,.heading{justify-content:space-between;gap:16px}
+nav{min-height:78px;padding:14px 0}
+.brand{font-size:21px;font-weight:700;letter-spacing:-.6px;gap:10px}
+.brand svg{color:#6de3c4}
+.brand small{font-weight:500;font-size:14px;color:#bed0db;margin-left:10px;border-left:1px solid #48606d;padding-left:18px;letter-spacing:0}
+form,.filters{gap:10px;font-weight:550;font-size:14px}
+form label{color:#d2e1e7}
+input,button,select{font:inherit;border:1px solid var(--line);height:42px;border-radius:7px;padding:0 14px;min-width:0;background:white;color:inherit}
+input{background:#1d3a48;border-color:#506974;letter-spacing:1px;width:220px}
+input::placeholder{color:#b5c7ce;letter-spacing:0}
+button,select{cursor:pointer}
+button{font-weight:650;gap:8px;justify-content:center}
+button:hover{background:#edf5f4}
+form button{background:#76e6c8;border-color:#76e6c8;color:#0e3838}
+form button:hover{background:#a3f5dd}
+:focus-visible{outline:3px solid #e79525;outline-offset:3px}
+main{padding:38px 0 70px}
+h1{font-size:clamp(26px,3vw,34px);letter-spacing:-1px;line-height:1.2}
+h2{font-size:20px;letter-spacing:-.45px}
+.eyebrow,.columns{font-size:12px;font-weight:700;letter-spacing:1.15px;text-transform:uppercase;color:var(--sub)}
+.eyebrow{color:var(--teal);margin-bottom:6px}
+.panel{background:white;border:1px solid var(--line);border-radius:12px;box-shadow:0 2px 3px #20344305;overflow:hidden}
+#metrics{display:grid;grid-template-columns:repeat(5,1fr);margin:26px 0}
+.metric{padding:21px 24px;border-right:1px solid var(--line);min-width:0}
+.metric:last-child{border:0;background:#e4f5f1;color:#005b53}
+.metric span,.hint{color:var(--sub);font-size:14px}
+.metric strong{display:block;margin-top:8px;font-size:clamp(23px,2.3vw,33px);font-weight:640;letter-spacing:-1px;line-height:1.15;overflow-wrap:anywhere;font-variant-numeric:tabular-nums}
+.bar{padding:22px 24px}
+.columns,.record{display:grid;grid-template-columns:1.15fr 1.15fr 1.6fr 1.25fr .8fr 1fr;align-items:center;gap:16px;padding:13px 24px}
+.columns{background:#f6f8fa;border-block:1px solid var(--line);letter-spacing:.5px}
+.record{font-size:14px;overflow-wrap:anywhere;min-height:56px}
+.record+.record{border-top:1px solid #e8edef}
+.record:hover{background:#f8fbfc}
+.cell{min-width:0}
+.cell:first-child{font-weight:650}
+.cell:nth-child(4),.cell:nth-child(5){font:14px ui-monospace,monospace}
+.state{display:inline-flex;align-items:center;gap:7px;color:#235890;background:#eaf2fc;border-radius:20px;padding:4px 10px;font-size:13px;font-weight:600}
+.state:before{content:"";width:7px;height:7px;border-radius:50%;background:currentColor}
+.exploited{color:#a2263b;background:#feecef}
+.overdue{color:#8c4a0b;background:#fff0d7}
+.notice{text-align:center;padding:54px 20px;color:var(--sub)}
+.notice h2{color:#182a38;margin-bottom:6px}
+.notice button{margin:18px auto 0}
+#message{margin:7vh auto 0;max-width:610px}
+#message svg{color:var(--teal);margin-bottom:14px}
+#denied{color:#a2263b;font-weight:600}
+@media(max-width:900px){
+ .brand small{display:none}
+ .columns{display:none}
+ .record{grid-template-columns:repeat(3,minmax(0,1fr));border-top:1px solid var(--line);padding:18px 22px}
+ .cell:before{content:attr(data-label);display:block;font:600 12px system-ui;color:var(--sub);margin-bottom:5px}
+ .metric{padding:18px 14px}
+}
+@media(max-width:690px){
+ nav,.bar{align-items:stretch;flex-direction:column}
+ nav{gap:10px;padding:16px 0 20px}
+ .brand small{display:inline}
+ form{display:grid;grid-template-columns:1fr auto;gap:6px 10px}
+ form label{grid-column:1/-1}
+ input{width:100%}
+ main{padding:24px 0 42px}
+ .heading{gap:8px}
+ .heading button{padding:0 11px;font-size:14px}
+ #metrics{grid-template-columns:1fr 1fr;margin:18px 0}
+ .metric{border-bottom:1px solid var(--line);padding:14px 16px}
+ .metric:nth-child(even){border-right:0}
+ .metric:last-child{grid-column:1/-1}
+ .bar,.record{padding:16px}
+ .record{grid-template-columns:repeat(2,minmax(0,1fr));gap:14px}
+ .filters select{flex:1}
+ #message{margin-top:28px}
+ .notice{padding:32px 18px}
+}
+</style>
+</head>
+<body>
+<header><nav>
+<div class="brand"><svg aria-hidden="true" width="32" height="32" viewBox="0 0 32 32" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linejoin="round"><path d="m2 10 14-7 14 7-14 7zM2 16l14 7 14-7M2 22l14 7 14-7"/></svg>Exposure <small>Operations</small></div>
+<form id="access">
+<label for="token">Ops token</label>
+<input id="token" data-testid="dashboard-token" type="password" autocomplete="off" placeholder="Enter token" spellcheck="false">
+<button data-testid="dashboard-open" type="submit">Open fleet</button>
+</form>
+</nav></header>
+<main>
+<section class="notice panel" id="message" aria-live="polite">
+<svg width="44" height="44" viewBox="0 0 44 44" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><rect x="8" y="18" width="28" height="21" rx="5"/><path d="M14 18v-6a8 8 0 0 1 16 0v6M22 26v6"/><circle cx="22" cy="26" r="1.5"/></svg>
+<h2 id="title">Open your fleet overview</h2>
+<p id="hint">Enter your ops token above to see current risk and open exposures.</p>
+<p id="denied" role="alert" data-testid="dashboard-error" hidden>Access denied. Enter a valid ops token.</p>
+<button id="retry" hidden>Try again</button>
+</section>
+<section id="fleet" hidden>
+<div class="heading"><div><p class="eyebrow">Operations</p><h1>Fleet overview</h1></div>
+<button id="refresh" data-testid="dashboard-refresh"><svg width="18" height="18" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M17 8a7.2 7.2 0 1 0-.5 6M17 3v5h-5"/></svg>Refresh</button></div>
+<div id="metrics" class="panel"></div>
+<section class="panel">
+<div class="bar"><div><h2>Open exposures</h2><p id="count" class="hint"></p></div>
+<label class="filters">Ecosystem<select data-testid="exposures-ecosystem" id="filter">
+<option value="">All ecosystems</option><option value="plain">Plain</option><option value="wren">Wren</option><option value="heron">Heron</option><option value="crane">Crane</option>
+</select></label></div>
+<div class="columns"><span>Deployment</span><span>Advisory</span><span>Package</span><span>Version</span><span>Due day</span><span>State</span></div>
+<div data-testid="exposures" id="rows"></div>
+<div class="notice" id="empty" hidden><h2>No open exposures</h2><p>There are no matching records for this selection.</p></div>
+</section>
+</section>
+</main>
+<script>
+const el = id => document.getElementById(id)
+const metrics = {day:'Current day',open_exposures:'Open exposures',overdue:'Overdue',exploited_open:'Exploited open',risk:'Total risk'}
+const labels = ['Deployment','Advisory','Package','Version','Due day','State']
+function node(tag, value, className, test) {
+  const item = document.createElement(tag)
+  item.textContent = value
+  if (className) item.className = className
+  if (test) item.dataset.testid = test
+  return item
+}
+function render(summary, page) {
+  for (const [field, label] of Object.entries(metrics)) {
+    const card = node('div','','metric')
+    card.append(node('span',label),node('strong',summary[field],'','summary-'+field.replaceAll('_','-')))
+    el('metrics').append(card)
+  }
+  for (const x of page.exposures) {
+    const id = 'exposure-'+x.deployment_id+'/'+x.advisory_id
+    const row = node('div','','record',id)
+    const state = x.exploited ? 'exploited' : x.overdue ? 'overdue' : 'open'
+    const cells = [x.deployment_id,x.advisory_id,x.ecosystem+' '+x.package,x.version,x.fix_by,state]
+    const suffixes = ['deployment','advisory','package','version','due','state']
+    cells.forEach((value,i) => {
+      const cell = node('div','','cell')
+      cell.dataset.label = labels[i]
+      cell.append(node('span',value,i===5 ? 'state '+state : '',id+'-'+suffixes[i]))
+      row.append(cell)
+    })
+    el('rows').append(row)
+  }
+  el('empty').hidden = page.exposures.length !== 0
+  el('count').textContent = page.has_more ? 'Showing the first 50 matches' : page.exposures.length+' shown'
+  el('message').hidden = true
+  el('fleet').hidden = false
+}
+let request
+function clearFleet(title,hint) {
+  request?.abort()
+  el('fleet').hidden = true
+  el('metrics').replaceChildren()
+  el('rows').replaceChildren()
+  el('title').textContent = title
+  el('hint').textContent = hint
+  el('denied').hidden = el('retry').hidden = true
+  el('message').hidden = false
+}
+async function load(event) {
+  event?.preventDefault()
+  const focus = document.activeElement
+  clearFleet('Loading fleet…','Retrieving the latest records.')
+  request = new AbortController()
+  const signal = request.signal
+  const token = el('token').value
+  const filter = el('filter').value
+  const read = async url => {
+    const response = await fetch(url,{signal,cache:'no-store',headers:{Authorization:'Bearer '+token}})
+    if ([401,403].includes(response.status)) throw new Error('denied')
+    if (!response.ok) throw new Error('network')
+    return JSON.parse(await response.text(), (k,v,ctx) => typeof v === 'number' && ctx?.source ? ctx.source : v)
+  }
+  try {
+    if (!token) throw new Error('denied')
+    const summary = await read('/summary')
+    const page = await read('/exposures?limit=50'+(filter ? '&ecosystem='+filter : ''))
+    if (signal.aborted) return
+    render(summary,page)
+    if (focus === el('filter') || focus === el('refresh')) focus.focus({preventScroll:true})
+    if (focus === el('retry')) el('refresh').focus()
+  } catch(error) {
+    if (signal.aborted) return
+    const denied = error.message === 'denied'
+    clearFleet(denied ? 'Unable to open fleet' : 'Connection interrupted',denied ? '' : 'Check your connection and try again.')
+    el('denied').hidden = !denied
+    el('retry').hidden = denied
+  }
+}
+el('token').oninput = () => clearFleet('Open your fleet overview','Select Open fleet to load the latest records.')
+el('access').onsubmit = el('refresh').onclick = el('retry').onclick = el('filter').onchange = load
+</script>
+</body>
+</html>
