@@ -28,6 +28,7 @@ class Package:
         self.eco = eco
         self.releases = {}
         self.needs = {}
+        self.requiring = defaultdict(set)
         self.yanked = set()
         self.ranges = {}
         self._coverage = None
@@ -42,6 +43,8 @@ class Package:
             deps[self.eco, row["package"]] = (lo and version(self.eco, lo),
                                                hi and version(self.eco, hi))
         self.needs[v] = deps
+        for dep in deps:
+            self.requiring[dep].add(v)
         self.releases[version(self.eco, v)] = v
         self._coverage = None
 

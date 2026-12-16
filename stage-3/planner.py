@@ -18,6 +18,15 @@ def urgency(a, day):
     return severity * (1000 + 3 * a["likelihood"] * 10 // (10 + age))
 
 
+def excluded(package, running, cache):
+    """A joint upgrade can change versions but cannot install a missing package."""
+    missing = frozenset(dep for dep in package.requiring if dep not in running)
+    key = package, missing
+    if key not in cache:
+        cache[key] = frozenset(package.yanked).union(*(package.requiring[q] for q in missing))
+    return cache[key]
+
+
 class Targets:
     """Score all releases with a sweep of the advisory boundaries."""
     def __init__(self, package, weights):
@@ -25,7 +34,6 @@ class Targets:
         self.index = {v: i for i, v in enumerate(self.versions)}
         self.spans = package.spans
         self.weights = weights
-        self.yanked = package.yanked
         change = [0] * (len(self.versions) + 1)
         for aid, spans in self.spans.items():
             for left, right in spans:
@@ -33,7 +41,7 @@ class Targets:
                 change[right] -= weights[aid]
         self.base = list(accumulate(change))
 
-    def evaluate(self, v, held, deadlines, day, wait, ranked):
+    def evaluate(self, v, held, deadlines, day, wait, ranked, blocked):
         # Count continuing exposures separately from their risk. A zero-risk
         # advisory still needs a slot if a newer version can close it.
         n = len(self.versions)
@@ -58,7 +66,7 @@ class Targets:
         for i in range(n):
             continuing += count[i]
             late += penalty[i]
-            if i > running and continuing < len(held) and self.versions[i] not in self.yanked:
+            if i > running and continuing < len(held) and self.versions[i] not in blocked:
                 benefit = current - self.base[i] - late
                 # Newest wins ties. New exposures have no overdue premium.
                 if ranked:
@@ -73,6 +81,7 @@ def upgrades(fleet, day, slots):
         return []
     weights = {a: urgency(row, day) for a, row in fleet.advisories.items()}
     options, choices = {}, {}
+    exclusions = {}
     groups = {}
     candidates = []
     for did, deployment in fleet.deployments.items():
@@ -88,9 +97,11 @@ def upgrades(fleet, day, slots):
             if name not in options:
                 options[name] = Targets(package, weights)
             deadlines = fleet.open[did]
-            key = name, v, wait, tuple(deadlines[a][1] for a in held)
+            blocked = excluded(package, fleet.running[did], exclusions)
+            key = name, v, blocked, wait, tuple(deadlines[a][1] for a in held)
             if key not in choices:
-                choices[key] = options[name].evaluate(v, held, deadlines, day, wait, fleet.dependencies)
+                choices[key] = options[name].evaluate(v, held, deadlines, day, wait,
+                                                      fleet.dependencies, blocked)
             choice = choices[key]
             if fleet.dependencies:
                 if choice:
@@ -280,6 +291,7 @@ def validate_joint(fleet, moved, eligible, remaining):
         return
 
     selection = None
+    exclusions = {}
     for did in eligible:
         for p, current in fleet.running[did].items():
             if p in moved.get(did, {}):
@@ -297,6 +309,7 @@ def validate_joint(fleet, moved, eligible, remaining):
                         if q[0] != "plain":
                             selection.paid[q] = selection.paid.get(q, 0) | (1 << i)
             start = selection.rules.index[p][current]
+            blocked = excluded(package, fleet.running[did], exclusions)
             targets = ((0, i) for i, v in enumerate(selection.rules.names[p])
-                       if i > start and v not in package.yanked and not held <= package.coverage[v])
+                       if i > start and v not in blocked and not held <= package.coverage[v])
             require(selection.proposal(did, p, targets) is None)
