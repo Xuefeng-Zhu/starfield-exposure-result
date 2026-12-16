@@ -50,6 +50,8 @@ class Fleet:
         self.frozen = defaultdict(list)
         self.advisories = {}
         self.plans = set()
+        self.plan_cache = {}
+        self.transitions = set()
         self.replies = {}
         self.summary_cache = None
         if initial:
@@ -88,10 +90,12 @@ class Fleet:
                     if aid not in held:
                         due = deadline(day, adv["severity"])
                         held[aid] = day, due
+                        self.transitions.update((due - 4, due + 1))
                         self.risk.add(d, p, aid, due)
                 elif aid in held:
                     self.risk.remove(d, p, aid, held.pop(aid)[1])
         if old != inventory:
+            self.plan_cache.clear()
             self.via[d] = origins(inventory, self.needs)
         self.inventory[d] = inventory
         self.deployments[d].update(last_scan_day=day, packages=sorted(
@@ -146,6 +150,7 @@ class Fleet:
             self.advisories[aid] = self.by_package[package][aid] = adv
             self.risk.publish(aid, adv["severity"])
             due = deadline(day, adv["severity"])
+            self.transitions.update((due - 4, due + 1))
             for d, inventory in self.inventory.items():
                 if package in inventory and matches(inventory[package], adv):
                     self.history.before(self, d, day)
@@ -169,7 +174,10 @@ class Fleet:
             self.scan(target, body)
         else:
             self.history.before(self, target, day)
-            self.deployments[target].update({k: v for k, v in body.items() if k != "day"})
+            settings = {k: v for k, v in body.items() if k != "day"}
+            if any(self.deployments[target][k] != v for k, v in settings.items()):
+                self.plan_cache.clear()
+                self.deployments[target].update(settings)
         return 200, {"deployment": self.deployments[target]}
 
     def write(self, actor, key, action, target, body, generation=3):
@@ -182,6 +190,8 @@ class Fleet:
             return answer, False
         try:
             status, obj = self.apply(action, target, body, actor)
+            if action in ("releases", "advisories", "exploited", "yanks"):
+                self.plan_cache.clear()
             self.day = body["day"]
             self.summary_cache = None
         except Problem as error:
