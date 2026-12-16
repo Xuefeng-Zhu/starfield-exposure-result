@@ -28,8 +28,17 @@ class Record(NamedTuple):
     row: dict
     inventory: dict
     via: dict
-    opened: dict
-    deadlines: tuple
+    groups: tuple
+
+    def opened(self, ids):
+        # Equal opening and deadline dates share one immutable bit mask.
+        held = {}
+        for episode, mask in self.groups:
+            while mask:
+                bit = mask & -mask
+                held[ids[bit.bit_length() - 1]] = episode
+                mask -= bit
+        return held
 
 
 class History:
@@ -77,12 +86,30 @@ class History:
 
     @staticmethod
     def snapshot(fleet, d):
-        dates = {}
-        for group in fleet.risk.deadlines.get(d, {}).values():
-            for due, mask in group.items():
-                dates[due] = dates.get(due, 0) | mask
         return Record(fleet.deployments[d].copy(), fleet.inventory[d], fleet.via[d],
-                      fleet.open[d].copy(), tuple(dates.items()))
+                      tuple(fleet.risk.episodes.get(d, {}).items()))
+
+    def repeat_scan(self, fleet, d, day, inventory):
+        """Identical inventory only changes the last scan date. Neither
+        exposure reads nor summaries at any knowledge cutoff can change."""
+        prior = self.at(d, day)
+        if inventory != (prior.inventory if prior else fleet.inventory[d]):
+            return False
+        i = bisect_right(self.starts[d], day)
+        if day and (not i or self.starts[d][i - 1] != day):
+            self.starts[d].insert(i, day)
+            self.versions[d].insert(i, prior or self.snapshot(fleet, d))
+            i += 1
+        for j in range(i, len(self.versions[d])):
+            entry = self.versions[d][j]
+            last = entry.row["last_scan_day"]
+            if last is not None and last >= day:
+                return True
+            self.versions[d][j] = entry._replace(row=dict(entry.row, last_scan_day=day))
+        row = fleet.deployments[d]
+        if row["last_scan_day"] is None or day > row["last_scan_day"]:
+            row["last_scan_day"] = day
+        return True
 
     def before(self, fleet, d, day):
         # Save at most one predecessor per deployment and effective day.
@@ -119,11 +146,12 @@ class History:
             fleet.deployments[d] = prior.row.copy()
             fleet.inventory[d] = prior.inventory
             fleet.via[d] = prior.via
-            fleet.open[d] = prior.opened.copy()
+            fleet.open[d] = prior.opened(fleet.risk.ids)
+            fleet.risk.episodes.pop(d, None)
             fleet.risk.deadlines.pop(d, None)
-            for aid, (_, due) in prior.opened.items():
+            for aid, episode in fleet.open[d].items():
                 adv = fleet.advisories[aid]
-                fleet.risk.add(d, (adv["ecosystem"], adv["package"]), aid, due)
+                fleet.risk.add(d, (adv["ecosystem"], adv["package"]), aid, episode)
 
     def following(self, d, day):
         # Sequence numbers are unique within a journal. Both inputs are

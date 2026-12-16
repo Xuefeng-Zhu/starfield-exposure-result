@@ -53,6 +53,7 @@ class Fleet:
         self.advisories = {}
         self.plans = set()
         self.plan_cache = {}
+        self.last_full = None
         self.transitions = set()
         self.replies = {}
         self.summary_cache = None
@@ -87,12 +88,12 @@ class Fleet:
             return
         self.history.before(self, d, day)
         if old:
-            self.risk.remove(d, package, aid, old[1])
+            self.risk.remove(d, package, aid, old)
             del held[aid]
         if new:
             held[aid] = new
             self.transitions.update((new[1] - 4, new[1] + 1))
-            self.risk.add(d, package, aid, new[1])
+            self.risk.add(d, package, aid, new)
 
     def apply_event(self, d, day, seq, action, data, historical=False):
         old = self.inventory[d]
@@ -105,6 +106,7 @@ class Fleet:
         if action == "changes":
             if any(self.deployments[d][k] != v for k, v in data.items()):
                 self.plan_cache.clear()
+                self.last_full = None
                 self.deployments[d].update(data)
             return
         inventory = data
@@ -117,6 +119,7 @@ class Fleet:
                         adv = self.history.revision(aid, (day, seq))
                     self.reconcile(d, p, aid, adv, inventory.get(p), day)
             self.plan_cache.clear()
+            self.last_full = None
             self.via[d] = origins(inventory, self.needs)
             self.inventory[d] = inventory
             self.deployments[d]["packages"] = [
@@ -136,7 +139,8 @@ class Fleet:
         insort(self.history.local[d], event)
         if day >= self.day:
             self.apply_event(d, *event)
-        else:
+        elif not self.history.repeat_scan(self, d, day, data):
+            self.last_full = None
             self.history.rewind(self, d, day)
             self.apply_event(d, *event, historical=True)
             for later in self.history.following(d, day):
@@ -222,6 +226,7 @@ class Fleet:
                     conflict("unknown_release")
                 if order in self.yanked[package]:
                     conflict("already_yanked")
+                self.last_full = None
                 self.yanked[package].add(order)
                 return 200, {"yank": dict(named(body), version=self.releases[package][order])}
             if order in self.releases[package]:
@@ -332,7 +337,7 @@ class Fleet:
             if d < cursor[0] or actor not in ("ops", "team/" + self.deployments[d]["team_id"]):
                 continue
             past = self.history.at(d, day, known)
-            held = past.opened if past else self.open[d]
+            held = past.opened(self.risk.ids) if past else self.open[d]
             inventory = past.inventory if past else self.inventory[d]
             via = past.via if past else self.via[d]
             for a in sorted(held):

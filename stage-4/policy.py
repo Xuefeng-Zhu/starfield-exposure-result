@@ -55,7 +55,15 @@ def validate_plan(state, day, slots, upgrades):
     frozen = frozen_on(state, day)
     # A validated list contains only records of strings. Exact list equality
     # is sufficient when no planning inputs except the calendar have changed.
-    cache_key = ("verified", day % 7, sum(t <= day for t in state.transitions)
+    # A full plan has no fill obligation. Its legality cannot be changed
+    # by a new advisory, flag, acceptance, or release. Inventory, settings
+    # and yank changes invalidate this separate cache.
+    weekday = day % 7
+    blocked = frozen.union(d for d, row in state.deployments.items()
+                           if weekday not in row["windows"])
+    if state.last_full == (slots, blocked, upgrades):
+        return
+    cache_key = ("verified", weekday, sum(t <= day for t in state.transitions)
                  if state.history.acceptances else 0)
     if state.plan_cache.get(cache_key) == (slots, frozen, upgrades):
         return
@@ -111,7 +119,10 @@ def validate_plan(state, day, slots, upgrades):
                 if constraints is None:
                     constraints = Constraints(state)
                 require(not constraints.solve(running, fixed, p, choices, paid, remaining))
-    state.plan_cache[cache_key] = slots, frozen, upgrades
+    if remaining:
+        state.plan_cache[cache_key] = slots, frozen, upgrades
+    else:
+        state.last_full = slots, blocked, upgrades
 
 
 def plan(state, day, slots):

@@ -143,6 +143,7 @@ def replay(raw):
         if index + 1 == third:
             fleet.history.knowledge_floor = fleet.day
     fleet.plan_cache.clear()
+    fleet.last_full = None
     return fleet
 
 
