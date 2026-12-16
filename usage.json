@@ -1,0 +1,16 @@
+{
+  "workspace": "/workspace/band-work/result-11",
+  "sessions": 4,
+  "models": {
+    "gpt-6.3-astra": {
+      "input": 1469362,
+      "cache_write": 0,
+      "cache_read": 144705998,
+      "output": 250871,
+      "first": "2026-12-16T19:53:49.367Z",
+      "last": "2026-12-16T21:01:51.993Z",
+      "sessions": 4
+    }
+  },
+  "note": "Recorded by hand from the four Codex seat session logs. All seats ran gpt-6.3-astra. input is uncached input (total input 146,175,360 minus 144,705,998 cached). Output includes 25,749 reasoning tokens."
+}
