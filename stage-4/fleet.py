@@ -93,7 +93,7 @@ class Fleet:
     def exists(self, op, uid, who):
         if uid is None:
             return True
-        if op in ("exploited", "advisory"):
+        if op in ("exploited", "advisory", "amendments", "withdrawal"):
             return uid in self.advisories
         return self.visible(who, uid)
 
