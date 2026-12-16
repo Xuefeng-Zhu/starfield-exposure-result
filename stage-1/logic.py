@@ -1058,49 +1058,24 @@ class Service:
         for pkg, vers in st["releases"].items():
             lst = sorted(vers.keys(), key=parse_ver)
             rel_sorted[pkg] = (lst, [parse_ver(v) for v in lst])
-        groups = []
-        for dep in st["deployments"].values():
-            if (day % 7) not in dep["windows"]:
+        # advisories grouped by package, with their vulnerable index-intervals
+        # over that package's sorted released versions (merged union per adv)
+        adv_by_pkg = {}
+        for adv in st["advisories"].values():
+            if adv["published_day"] > day:
                 continue
-            dep_id = dep["deployment_id"]
-            open_map = st["exposures"].get(dep_id)
-            if not open_map:
-                continue
-            # days until this deployment is next eligible (for horizon loss)
-            horizon = 1
-            while horizon <= 7 and ((day + horizon) % 7) not in dep["windows"]:
-                horizon += 1
-            if horizon > 7:
-                horizon = 7
-            exps_by_pkg = {}
-            for aid, exp in open_map.items():
-                exps_by_pkg.setdefault(exp["package"], []).append((aid, exp))
-            for pkg, cur_ver in dep["packages"].items():
-                exps = exps_by_pkg.get(pkg)
-                if not exps:
-                    continue
-                entry = rel_sorted.get(pkg)
-                if entry is None:
-                    continue
+            adv_by_pkg.setdefault(adv["package"], []).append(adv)
+        pkg_adv_info = {}
+
+        def adv_info(pkg):
+            if pkg in pkg_adv_info:
+                return pkg_adv_info[pkg]
+            entry = rel_sorted.get(pkg)
+            out = []
+            if entry is not None:
                 vers, vtups = entry
                 n = len(vers)
-                ci = bisect.bisect_left(vtups, parse_ver(cur_ver))
-                if ci >= n or vtups[ci] != parse_ver(cur_ver):
-                    continue
-                if ci + 1 >= n:
-                    continue
-                diff_val = [0] * (n + 2)
-                diff_cnt = [0] * (n + 2)
-                for aid, exp in exps:
-                    adv = st["advisories"][aid]
-                    w = 0
-                    for t in range(day, day + horizon):
-                        w += self.weight_on(dep["criticality"], adv["severity"],
-                                            adv["exploited_day"], exp["fix_by"], t)
-                    # compute closed ranges over all ranges of this advisory:
-                    # candidate is vulnerable if inside ANY range, so closed
-                    # weight is added per-candidate below via complement of
-                    # the union.  Build union intervals first.
+                for adv in adv_by_pkg.get(pkg, []):
                     intervals = []
                     for r in adv["ranges"]:
                         ilo = bisect.bisect_left(vtups, parse_ver(r["introduced"])) \
@@ -1119,7 +1094,88 @@ class Service:
                                 merged[-1] = (merged[-1][0], ihi)
                         else:
                             merged.append((ilo, ihi))
-                    # closed ranges: [ci+1, n) minus merged intervals
+                    out.append((adv, merged))
+            pkg_adv_info[pkg] = out
+            return out
+
+        def model_open(dep, pkg, cur_ver):
+            """Advisories this dep is exposed to for pkg, derived directly
+            from what it runs and the published advisories (not from the
+            stored exposure map).  fix_by comes from the stored exposure
+            when present, else an approximation used only for ranking."""
+            curt = parse_ver(cur_ver)
+            stored = st["exposures"].get(dep["deployment_id"], {})
+            out = []
+            for adv, merged in adv_info(pkg):
+                if any(range_contains(curt, r) for r in adv["ranges"]):
+                    exp = stored.get(adv["advisory_id"])
+                    if exp is not None:
+                        fix_by = exp["fix_by"]
+                    else:
+                        opened = adv["published_day"]
+                        if dep["last_scan_day"] is not None:
+                            opened = max(opened, dep["last_scan_day"])
+                        fix_by = opened + fix_by_delta(adv["severity"])
+                    out.append((adv, merged, fix_by))
+            return out
+
+        def closing_candidate(pkg, ci, open_list, dep, cur_ver):
+            """Smallest released index >ci outside the union of the
+            highest-today-weight closable advisory, or None.  Direct
+            interval-gap check over that advisory's merged union."""
+            vers, vtups = rel_sorted[pkg]
+            n = len(vers)
+            ranked = sorted(
+                open_list,
+                key=lambda t: -self.weight_on(dep["criticality"], t[0]["severity"],
+                                              t[0]["exploited_day"], t[2], day),
+            )
+            for adv, merged, fix_by in ranked:
+                pos = ci + 1
+                for ilo, ihi in merged:
+                    if ihi <= pos:
+                        continue
+                    if ilo > pos:
+                        break
+                    pos = max(pos, ihi)
+                    if pos >= n:
+                        break
+                if pos < n:
+                    return vers[pos]
+            return None
+
+        groups = []
+        model_cache = {}  # (dep_id, pkg) -> (dep, cur_ver, ci, open_list)
+        for dep in st["deployments"].values():
+            if (day % 7) not in dep["windows"]:
+                continue
+            dep_id = dep["deployment_id"]
+            horizon = 1
+            while horizon <= 7 and ((day + horizon) % 7) not in dep["windows"]:
+                horizon += 1
+            if horizon > 7:
+                horizon = 7
+            for pkg, cur_ver in dep["packages"].items():
+                entry = rel_sorted.get(pkg)
+                if entry is None:
+                    continue
+                vers, vtups = entry
+                n = len(vers)
+                curt = parse_ver(cur_ver)
+                ci = bisect.bisect_left(vtups, curt)
+                if ci >= n or vtups[ci] != curt or ci + 1 >= n:
+                    continue
+                open_list = model_open(dep, pkg, cur_ver)
+                if not open_list:
+                    continue
+                model_cache[(dep_id, pkg)] = (dep, cur_ver, ci, open_list)
+                diff_val = [0] * (n + 2)
+                diff_cnt = [0] * (n + 2)
+                for adv, merged, fix_by in open_list:
+                    w = 0
+                    for t in range(day, day + horizon):
+                        w += self.weight_on(dep["criticality"], adv["severity"],
+                                            adv["exploited_day"], fix_by, t)
                     cur = ci + 1
                     for ilo, ihi in merged:
                         if ihi <= cur:
@@ -1161,8 +1217,50 @@ class Service:
                 })
         groups.sort(key=lambda g: (-g["value"], -g["count"],
                                    g["deployment_id"], g["package"]))
+        chosen = groups[:slots]
+        if len(chosen) >= slots:
+            return [
+                {"deployment_id": g["deployment_id"], "package": g["package"],
+                 "version": g["version"]}
+                for g in chosen
+            ]
+        # Rule-4 repair pass (only when slots remain): verify every chosen
+        # upgrade really closes a model-open exposure, replace/drop if not,
+        # then add a closing upgrade for every remaining eligible
+        # deployment/package with a closable model-open exposure.
+        final = []
+        chosen_set = set()
+        for g in chosen:
+            key = (g["deployment_id"], g["package"])
+            dep, cur_ver, ci, open_list = model_cache[key]
+            vt = parse_ver(g["version"])
+            closes = any(
+                not any(range_contains(vt, r) for r in adv["ranges"])
+                for adv, merged, fix_by in open_list
+            )
+            if closes:
+                final.append(g)
+                chosen_set.add(key)
+            else:
+                repl = closing_candidate(g["package"], ci, open_list, dep, cur_ver)
+                if repl is not None:
+                    final.append({"deployment_id": g["deployment_id"],
+                                  "package": g["package"], "version": repl,
+                                  "value": g["value"], "count": g["count"]})
+                    chosen_set.add(key)
+        for key in sorted(model_cache.keys()):
+            if len(final) >= slots:
+                break
+            if key in chosen_set:
+                continue
+            dep, cur_ver, ci, open_list = model_cache[key]
+            cand = closing_candidate(key[1], ci, open_list, dep, cur_ver)
+            if cand is not None:
+                final.append({"deployment_id": key[0], "package": key[1],
+                              "version": cand, "value": 0, "count": 1})
+                chosen_set.add(key)
         return [
             {"deployment_id": g["deployment_id"], "package": g["package"],
              "version": g["version"]}
-            for g in groups[:slots]
+            for g in final
         ]
