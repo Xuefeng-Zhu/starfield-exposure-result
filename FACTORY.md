@@ -11,9 +11,9 @@ Provider: OpenCode Zen (hosted free tier)
 
 | Seat and mandate | Band handle | Effort | Responsibility |
 |---|---|---|---|
-| [Coordinator](mandates/coordinator.md) | `@frankzhu94/fz94-coordinator-r8` | Default (minimal recorded) | Number requirements, direct handoffs, audit verdicts and copy accepted folders |
-| [Implementer](mandates/implementer.md) | `@frankzhu94/fz94-implementer-r8` | High | Build the current service, Dockerfile and runbook, commit fixes and provide reproducible evidence |
-| [Reviewer](mandates/reviewer.md) | `@frankzhu94/fz94-reviewer-r8` | High | Design independent probes, measure loss and latency, run browser and harness checks and issue verdicts |
+| [Coordinator](mandates/fz94coordinatorr8.md) | `@frankzhu94/fz94-coordinator-r8` | Default (minimal recorded) | Number requirements, direct handoffs, audit verdicts and copy accepted folders |
+| [Implementer](mandates/fz94implementerr8.md) | `@frankzhu94/fz94-implementer-r8` | High | Build the current service, Dockerfile and runbook, commit fixes and provide reproducible evidence |
+| [Reviewer](mandates/fz94reviewerr8.md) | `@frankzhu94/fz94-reviewer-r8` | High | Design independent probes, measure loss and latency, run browser and harness checks and issue verdicts |
 
 1. Prepare Git, Docker, Band Desktop and OpenCode access. In the organizer checkout, activate a Python 3.12+ virtual environment, run `python -m pip install -r harness/requirements.txt` and then `python -m playwright install chromium`.
 2. Start a separate result repository with only the three mandates committed. Give each seat a fresh session, empty memory and its own Git name and email following `<role>-seat` and `<role>@band.local`. Give all seats access to the same absolute paths, Docker, browser checks and scratch space outside the result repository.
