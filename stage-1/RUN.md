@@ -24,3 +24,19 @@ uses the default declared in `policy.py`.
 
 For development with Python 3.12, run `EXPOSURE_DATA=./data PORT=8080 python server.py`.
 The service uses the standard library.
+
+## Organizer checks
+
+Set `RESULT_REPO` to an absolute path to a checkout at the revision under test.
+From the kit root, use a fresh evidence directory for each run.
+
+```sh
+cd /workspace/starfield-buildathon-2026
+RESULT_REPO=/workspace/band-work/result-10
+EVIDENCE=$(mktemp -d /workspace/band-work/checks/r10/1/organizer.XXXXXX)
+HOST_EVIDENCE="$EVIDENCE/host"
+ISOLATED_EVIDENCE="$EVIDENCE/isolated"
+
+.venv/bin/python -m harness run --track exposure --repo "$RESULT_REPO" --stage 1 --mode host --out "$HOST_EVIDENCE"
+.venv/bin/python -m harness run --track exposure --repo "$RESULT_REPO" --stage 1 --mode isolated --out "$ISOLATED_EVIDENCE"
+```
