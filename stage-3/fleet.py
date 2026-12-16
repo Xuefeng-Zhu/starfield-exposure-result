@@ -172,7 +172,7 @@ class Fleet:
             self.deployments[target].update({k: v for k, v in body.items() if k != "day"})
         return 200, {"deployment": self.deployments[target]}
 
-    def write(self, actor, key, action, target, body, legacy=False):
+    def write(self, actor, key, action, target, body, generation=3):
         identity = actor, key
         signature = action, target, body
         if identity in self.replies:
@@ -186,7 +186,9 @@ class Fleet:
             self.summary_cache = None
         except Problem as error:
             status, obj = error.status, error.body
-        answer = status, encode(legacy_reply(obj) if legacy else obj)
+        if generation < 3 and "release" in obj:
+            del obj["release"]["requires"]
+        answer = status, encode(legacy_reply(obj) if generation == 1 else obj)
         self.replies[identity] = signature, answer
         return answer, True
 

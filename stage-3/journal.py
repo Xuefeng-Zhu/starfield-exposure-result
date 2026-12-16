@@ -21,16 +21,20 @@ def allowed(actor, action):
     return actor.split("/")[0] in roles if isinstance(roles, tuple) else actor == roles
 
 
-def header(initial, legacy=0):
-    return encode({"initial": initial, "legacy": legacy}) + b"\n"
+def header(initial, legacy=0, previous=0):
+    return encode({"initial": initial, "legacy": legacy, "previous": previous}) + b"\n"
 
 
-def migrate(raw):
+def migrate(raw, source):
     if not raw:
         return raw
     first, _, events = raw.partition(b"\n")
-    return header(parse(first), events.count(b"\n")) + events
-
+    meta = parse(first)
+    count = events.count(b"\n")
+    if source == "exposure-1":
+        return header(meta, count) + events
+    fields(meta, "initial legacy")
+    return header(meta["initial"], meta["legacy"], count) + events
 
 
 class Gate:
@@ -78,7 +82,7 @@ class Archive:
 
     def export(self):
         packed = bytes(self.chunks) + self.compressor.copy().flush()
-        return encode(dict(format="exposure-2", history=base64.b64encode(packed).decode(),
+        return encode(dict(format="exposure-3", history=base64.b64encode(packed).decode(),
                            sha256=self.digest.hexdigest()))
 
 
@@ -88,9 +92,12 @@ def replay(raw):
     require(raw.endswith(b"\n"))
     lines = iter(raw.splitlines())
     meta = parse(next(lines))
-    fields(meta, "initial legacy")
+    fields(meta, "initial legacy previous")
     initial, legacy = meta["initial"], meta["legacy"]
     number(legacy, 0, raw.count(b"\n") - 1)
+    previous = meta["previous"]
+    number(previous, 0, raw.count(b"\n") - 1)
+    require(not previous or previous >= legacy)
     reset(initial, restoring=True)
     fleet = Fleet(initial)
     for index, line in enumerate(lines):
@@ -109,7 +116,12 @@ def replay(raw):
         if index < legacy:
             require(action not in ("freezes", "yanks") and "ecosystem" not in body)
             require(all("ecosystem" not in item for item in body.get("packages", ())))
-        _, fresh = fleet.write(actor, key, action, target, body, legacy=index < legacy)
+        if index < max(legacy, previous):
+            require("requires" not in body)
+        generation = 1 if index < legacy else 2 if index < previous else 3
+        _, fresh = fleet.write(actor, key, action, target, body, generation=generation)
+        if index + 1 == previous:
+            fleet.history.floor = fleet.day
         require(fresh)
     return fleet
 
@@ -117,14 +129,14 @@ def replay(raw):
 def restore(doc):
     try:
         require(type(doc) is dict and set(doc) == {"format", "history", "sha256"})
-        require(doc["format"] in ("exposure-1", "exposure-2") and type(doc["history"]) is str)
+        require(doc["format"] in ("exposure-1", "exposure-2", "exposure-3") and type(doc["history"]) is str)
         packed = base64.b64decode(doc["history"], validate=True)
         decoder = zlib.decompressobj()
         raw = decoder.decompress(packed, 512 * 1024 * 1024)
         require(decoder.eof and not decoder.unused_data)
         require(hashlib.sha256(raw).hexdigest() == doc["sha256"])
-        if doc["format"] == "exposure-1":
-            raw = migrate(raw)
+        if doc["format"] != "exposure-3":
+            raw = migrate(raw, doc["format"])
         return replay(raw), raw
     except (ValueError, TypeError, KeyError, IndexError, AttributeError, zlib.error, Problem):
         raise Problem() from None
