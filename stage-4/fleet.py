@@ -37,6 +37,7 @@ def legacy_reply(obj):
 class Fleet:
     def __init__(self, initial=None):
         self.day = 0
+        self.sequence = 0
         self.tokens = {}
         self.deployments = {}
         self.inventory = {}
@@ -130,7 +131,8 @@ class Fleet:
                 conflict("unknown_release")
         else:
             data = {k: v for k, v in body.items() if k != "day"}
-        event = day, len(self.replies), action, data
+        self.sequence += 1
+        event = day, self.sequence, action, data
         insort(self.history.local[d], event)
         if day >= self.day:
             self.apply_event(d, *event)
@@ -171,7 +173,8 @@ class Fleet:
         p = key(adv)
         self.advisories[aid] = self.by_package[p][aid] = adv
         if action != "exploited":
-            self.history.revise((day, len(self.replies)), adv)
+            self.sequence += 1
+            self.history.revise((day, self.sequence), adv)
             self.risk.publish(aid, adv["severity"], day)
             for d, inventory in self.inventory.items():
                 if p in inventory:
