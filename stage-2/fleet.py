@@ -3,12 +3,14 @@ from collections import defaultdict
 
 from policy import plan
 from risk import Risk
-from schema import Problem, version, require, ID, encode
+from schema import Problem, require, ID, encode
+from versions import ECOSYSTEMS, key, named, version
 
 
 def matches(v, adv):
-    return any((r["introduced"] is None or version(r["introduced"]) <= version(v))
-               and (r["fixed"] is None or version(v) < version(r["fixed"]))
+    eco = adv["ecosystem"]
+    return any((r["introduced"] is None or version(eco, r["introduced"]) <= version(eco, v))
+               and (r["fixed"] is None or version(eco, v) < version(eco, r["fixed"]))
                for r in adv["ranges"])
 
 
@@ -21,6 +23,15 @@ def conflict(code):
     raise Problem(409, code)
 
 
+def legacy_reply(obj):
+    """Stage 1 responses predate ecosystem fields, including nested records."""
+    if isinstance(obj, dict):
+        return {k: legacy_reply(v) for k, v in obj.items() if k != "ecosystem"}
+    if isinstance(obj, list):
+        return [legacy_reply(item) for item in obj]
+    return obj
+
+
 class Fleet:
     def __init__(self, initial=None):
         self.day = 0
@@ -30,7 +41,9 @@ class Fleet:
         self.open = {}
         self.risk = Risk()
         self.by_package = defaultdict(dict)
-        self.releases = defaultdict(set)
+        self.releases = defaultdict(dict)
+        self.yanked = defaultdict(set)
+        self.frozen = defaultdict(list)
         self.advisories = {}
         self.plans = set()
         self.replies = {}
@@ -55,8 +68,8 @@ class Fleet:
         return row
 
     def scan(self, d, body):
-        inventory = {item["package"]: item["version"] for item in body["packages"]}
-        if any(v not in self.releases.get(p, ()) for p, v in inventory.items()):
+        inventory = {key(item): item["version"] for item in body["packages"]}
+        if any(version(p[0], v) not in self.releases.get(p, ()) for p, v in inventory.items()):
             conflict("unknown_release")
         held = self.open[d]
         old = self.inventory[d]
@@ -74,9 +87,9 @@ class Fleet:
                     self.risk.remove(d, p, aid, held.pop(aid)[1])
         self.inventory[d] = inventory
         self.deployments[d].update(last_scan_day=day, packages=sorted(
-            body["packages"], key=lambda item: item["package"]))
+            map(named, body["packages"]), key=key))
 
-    def apply(self, action, target, body):
+    def apply(self, action, target, body, actor="ops"):
         day = body["day"]
         if day < self.day:
             conflict("stale_time")
@@ -92,17 +105,30 @@ class Fleet:
             self.used.add(token)
             self.callers[token] = actor
             return 200, {"token": {k: v for k, v in body.items() if k != "token"}}
-        if action == "releases":
-            releases = self.releases[body["package"]]
-            if body["version"] in releases:
+        if action == "freezes":
+            d = body["deployment_id"]
+            self.visible(actor, d)
+            self.frozen[d].append((body["from"], body["until"]))
+            return 201, {"freeze": body}
+        if action in ("releases", "yanks"):
+            package = key(body)
+            order = version(package[0], body["version"])
+            if action == "yanks":
+                if order not in self.releases.get(package, ()):
+                    conflict("unknown_release")
+                if order in self.yanked[package]:
+                    conflict("already_yanked")
+                self.yanked[package].add(order)
+                return 200, {"yank": dict(named(body), version=self.releases[package][order])}
+            if order in self.releases[package]:
                 conflict("already_released")
-            releases.add(body["version"])
-            return 201, {"release": body}
+            self.releases[package][order] = body["version"]
+            return 201, {"release": named(body)}
         if action == "advisories":
-            aid, package = body["advisory_id"], body["package"]
+            aid, package = body["advisory_id"], key(body)
             if aid in self.advisories:
                 conflict("already_exists")
-            adv = dict(body, published_day=day, exploited_day=None)
+            adv = dict(named(body), published_day=day, exploited_day=None)
             del adv["day"]
             self.advisories[aid] = self.by_package[package][aid] = adv
             self.risk.publish(aid, adv["severity"])
@@ -131,7 +157,7 @@ class Fleet:
             self.deployments[target].update({k: v for k, v in body.items() if k != "day"})
         return 200, {"deployment": self.deployments[target]}
 
-    def write(self, actor, key, action, target, body):
+    def write(self, actor, key, action, target, body, legacy=False):
         identity = actor, key
         signature = action, target, body
         if identity in self.replies:
@@ -140,17 +166,19 @@ class Fleet:
                 conflict("idempotency_key_reuse")
             return answer, False
         try:
-            status, obj = self.apply(action, target, body)
+            status, obj = self.apply(action, target, body, actor)
             self.day = body["day"]
             self.summary_cache = None
         except Problem as error:
             status, obj = error.status, error.body
-        answer = status, encode(obj)
+        answer = status, encode(legacy_reply(obj) if legacy else obj)
         self.replies[identity] = signature, answer
         return answer, True
 
     def exposures(self, actor, query):
-        require(query.keys() <= {"limit", "after", "deployment_id"})
+        require(query.keys() <= {"limit", "after", "deployment_id", "ecosystem"})
+        eco = query.get("ecosystem")
+        require(eco is None or eco in ECOSYSTEMS)
         if "deployment_id" in query:
             d = query["deployment_id"]
             self.visible(actor, d)
@@ -172,12 +200,14 @@ class Fleet:
             for a in sorted(self.open[d]):
                 if (d, a) <= cursor:
                     continue
+                adv = self.advisories[a]
+                if eco is not None and eco != adv["ecosystem"]:
+                    continue
                 if len(rows) == limit:
                     return dict(exposures=rows, has_more=True)
                 opened, due = self.open[d][a]
-                adv = self.advisories[a]
-                p = adv["package"]
-                rows.append(dict(deployment_id=d, advisory_id=a, package=p,
+                p = key(adv)
+                rows.append(dict(deployment_id=d, advisory_id=a, ecosystem=p[0], package=p[1],
                                  version=self.inventory[d][p], opened_day=opened,
                                  fix_by=due, exploited=adv["exploited_day"] is not None,
                                  overdue=self.day > due))
