@@ -1,0 +1,15 @@
+{
+  "workspace": "/workspace/band-work/result-05",
+  "sessions": 3,
+  "models": {
+    "gpt-6.3-astra": {
+      "input": 1739338,
+      "cache_write": 0,
+      "cache_read": 120674644,
+      "output": 264192,
+      "first": "2026-12-16T04:58:50.550Z",
+      "last": "2026-12-16T07:13:41.039Z",
+      "sessions": 3
+    }
+  }
+}
