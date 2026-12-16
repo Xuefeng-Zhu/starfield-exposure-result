@@ -6,7 +6,7 @@ import sys
 from urllib.parse import unquote, parse_qsl
 
 from fleet import Fleet
-from journal import Journal, restore, allowed, header
+from journal import Journal, restore, allowed, header, ADVISORY_ACTIONS
 from schema import Problem, encode, parse, require, reset, secret, validate
 
 DASHBOARD = Path(__file__).with_name("dashboard.html").read_bytes()
@@ -17,11 +17,13 @@ READERS = {"summary": ("ops",), "advisories": ("ops",),
 def route(path, write):
     parts = path.split("/")[1:]
     if write:
-        if len(parts) == 1 and parts[0] in ("tokens", "releases", "plans", "advisories", "yanks", "freezes"):
+        if len(parts) == 1 and parts[0] in ("tokens", "releases", "plans", "advisories", "yanks", "freezes", "acceptances"):
             return parts[0], None
-        if len(parts) == 3 and (parts[0], parts[2]) in {
-                ("deployments", "scans"), ("deployments", "changes"), ("advisories", "exploited")}:
-            return parts[2], parts[1]
+        if len(parts) == 3:
+            if parts[0] == "deployments" and parts[2] in ("scans", "changes"):
+                return parts[2], parts[1]
+            if parts[0] == "advisories" and parts[2] in ADVISORY_ACTIONS:
+                return parts[2], parts[1]
     else:
         if len(parts) == 1 and parts[0] in ("summary", "exposures"):
             return parts[0], None
@@ -84,14 +86,14 @@ class Handler(BaseHTTPRequestHandler):
             if not permitted:
                 raise Problem(403, "forbidden")
             if target is not None:
-                if action in ("advisories", "exploited"):
+                if action == "advisories" or action in ADVISORY_ACTIONS:
                     if target not in fleet.advisories:
                         raise Problem(404, "not_found")
                 else:
                     fleet.visible(actor, target)
             if write:
                 body = parse(raw)
-                validate(action, body)
+                validate(action, body, advisory=fleet.advisories.get(target))
                 keys = self.headers.get_all("Idempotency-Key", [])
                 require(len(keys) == 1 and 1 <= len(keys[0]) <= 200)
                 return store.submit(actor, keys[0], action, target, body)
@@ -103,7 +105,7 @@ class Handler(BaseHTTPRequestHandler):
             elif action == "deployments":
                 result = {"deployment": fleet.deployment(target, fleet.as_of(params))}
             elif action == "summary":
-                result = fleet.summary(fleet.as_of(params))
+                result = fleet.summary(*fleet.read_days(params))
             else:
                 result = fleet.exposures(actor, params)
             return 200, encode(result)

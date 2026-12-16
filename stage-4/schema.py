@@ -129,7 +129,13 @@ def bounds(eco, span):
     return lower, upper
 
 
-def validate(action, body, restoring=False):
+def ranges(eco, spans):
+    array(spans, 1, 10)
+    for span in spans:
+        bounds(eco, span)
+
+
+def validate(action, body, restoring=False, advisory=None):
     require(type(body) is dict)
     number(body.get("day"))
     if action in ("releases", "yanks"):
@@ -152,11 +158,25 @@ def validate(action, body, restoring=False):
         name(body["advisory_id"])
         number(body["severity"], 0, 100)
         number(body["likelihood"], 0, 1000)
-        array(body["ranges"], 1, 10)
-        for span in body["ranges"]:
-            bounds(eco, span)
-    elif action == "exploited":
+        ranges(eco, body["ranges"])
+    elif action == "amendments":
+        fields(body, "day", "ranges severity")
+        require(len(body) > 1)
+        if "severity" in body:
+            number(body["severity"], 0, 100)
+        if "ranges" in body:
+            ranges(advisory["ecosystem"], body["ranges"])
+    elif action == "withdrawal":
         fields(body, "day")
+    elif action == "exploited":
+        fields(body, "day", "since")
+        if "since" in body:
+            number(body["since"], 0, body["day"])
+    elif action == "acceptances":
+        fields(body, "day deployment_id advisory_id until")
+        name(body["deployment_id"])
+        name(body["advisory_id"])
+        number(body["until"], body["day"])
     elif action == "scans":
         fields(body, "day packages")
         array(body["packages"])
