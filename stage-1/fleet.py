@@ -2,6 +2,7 @@
 from collections import defaultdict
 
 from policy import plan
+from risk import Risk
 from schema import Problem, version, require, ID, encode
 
 
@@ -27,6 +28,7 @@ class Fleet:
         self.deployments = {}
         self.inventory = {}
         self.open = {}
+        self.risk = Risk()
         self.by_package = defaultdict(dict)
         self.releases = defaultdict(set)
         self.advisories = {}
@@ -65,9 +67,11 @@ class Fleet:
             for aid, adv in self.by_package.get(p, {}).items():
                 if p in inventory and matches(inventory[p], adv):
                     if aid not in held:
-                        held[aid] = day, deadline(day, adv["severity"])
-                else:
-                    held.pop(aid, None)
+                        due = deadline(day, adv["severity"])
+                        held[aid] = day, due
+                        self.risk.add(d, p, aid, due)
+                elif aid in held:
+                    self.risk.remove(d, p, aid, held.pop(aid)[1])
         self.inventory[d] = inventory
         self.deployments[d].update(last_scan_day=day, packages=sorted(
             body["packages"], key=lambda item: item["package"]))
@@ -101,16 +105,19 @@ class Fleet:
             adv = dict(body, published_day=day, exploited_day=None)
             del adv["day"]
             self.advisories[aid] = self.by_package[package][aid] = adv
+            self.risk.publish(aid, adv["severity"])
             due = deadline(day, adv["severity"])
             for d, inventory in self.inventory.items():
                 if package in inventory and matches(inventory[package], adv):
                     self.open[d][aid] = day, due
+                    self.risk.add(d, package, aid, due)
             return 201, {"advisory": adv}
         if action == "exploited":
             adv = self.advisories[target]
             if adv["exploited_day"] is not None:
                 conflict("already_exploited")
             adv["exploited_day"] = day
+            self.risk.exploited |= self.risk.bit[target]
             return 200, {"advisory": adv}
         if action == "plans":
             if day in self.plans:
@@ -178,17 +185,5 @@ class Fleet:
 
     def summary(self):
         if self.summary_cache is None:
-            total = late = flagged = risk = 0
-            for d, held in self.open.items():
-                criticality = self.deployments[d]["criticality"]
-                total += len(held)
-                for a, (_, due) in held.items():
-                    adv = self.advisories[a]
-                    exploited = adv["exploited_day"] is not None
-                    flagged += exploited
-                    late += self.day > due
-                    risk += criticality * adv["severity"] * (10 if exploited else 1) * (
-                        5 if self.day > due else 1)
-            self.summary_cache = dict(day=self.day, open_exposures=total, overdue=late,
-                                      exploited_open=flagged, risk=risk)
+            self.summary_cache = self.risk.summary(self.day, self.deployments)
         return self.summary_cache

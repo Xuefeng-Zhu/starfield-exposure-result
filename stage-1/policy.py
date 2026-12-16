@@ -5,7 +5,7 @@ from collections import defaultdict
 from schema import version
 
 
-def targets(releases, advisories):
+def targets(releases, advisories, risk):
     # Membership can change only at a range boundary. For each distinct
     # coverage set retain its newest release, which dominates older ties.
     versions = sorted(releases, key=version)
@@ -20,17 +20,17 @@ def targets(releases, advisories):
                 changes[begin].append((aid, 1))
                 changes[end].append((aid, -1))
     counts = defaultdict(int)
-    active = set()
+    active = 0
     choices = {}
     for i, v in enumerate(versions):
         for aid, delta in changes.get(i, ()):
             counts[aid] += delta
             if counts[aid]:
-                active.add(aid)
+                active |= risk.bit[aid]
             else:
-                active.discard(aid)
+                active &= ~risk.bit[aid]
         if i + 1 == len(versions) or i + 1 in changes:
-            choices[frozenset(active)] = v
+            choices[active] = v
     return choices
 
 
@@ -38,37 +38,39 @@ def plan(state, day, slots):
     if not slots:
         return []
     ranked, options, cache = [], {}, {}
-    costs = {a: adv["severity"] * (10 if adv["exploited_day"] is not None else 1)
-             for a, adv in state.advisories.items()}
+    risk = state.risk
     for d, row in state.deployments.items():
         if day % 7 not in row["windows"]:
             continue
         # A missed slot is more costly if the next window is far away.
         wait = min((w - day - 1) % 7 + 1 for w in row["windows"])
         priority = row["criticality"] * (10 + wait)
-        groups = defaultdict(dict)
-        for a, (_, due) in state.open[d].items():
-            groups[state.advisories[a]["package"]][a] = due
-        for package, due_dates in groups.items():
+        for package, dates in risk.deadlines.get(d, {}).items():
             running = state.inventory[d][package]
             if package not in options:
-                choices = targets(state.releases[package], state.by_package[package])
-                options[package] = [(v, affected, sum(costs[a] for a in affected))
+                choices = targets(state.releases[package], state.by_package[package], risk)
+                options[package] = [(v, affected, risk.weight(affected))
                                     for affected, v in choices.items()]
-            # Retained exposures keep their original deadline. Newly opened
-            # ones pay the ordinary weight. Include zero and negative gains
-            # in the ranking so a legal closure is never overlooked.
-            extra = {a: costs[a] * (4 if day > due else 2 if due < day + 5 else 0)
-                     for a, due in due_dates.items() if due < day + 5}
-            key = package, running, frozenset(extra.items())
+            active = late = soon = 0
+            for due, mask in dates.items():
+                active |= mask
+                if day > due:
+                    late |= mask
+                elif due < day + 5:
+                    soon |= mask
+            key = package, running, active, late, soon
             if key not in cache:
-                current = sum(costs[a] for a in due_dates) + sum(extra.values())
+                current = risk.weight(active)
                 best = None
                 for v, affected, cost in options[package]:
-                    if version(v) <= version(running) or affected.issuperset(due_dates):
+                    if version(v) <= version(running) or not active & ~affected:
                         continue
-                    retained = sum(bonus for a, bonus in extra.items() if a in affected)
-                    choice = (current - cost - retained, version(v), v)
+                    # Newly opened exposures pay the ordinary weight. Retained
+                    # ones keep overdue and near-deadline priority.
+                    closed = active & ~affected
+                    gain = (current - cost + 4 * risk.weight(late & closed)
+                            + 2 * risk.weight(soon & closed))
+                    choice = (gain, version(v), v)
                     if best is None or choice > best:
                         best = choice
                 cache[key] = best

@@ -4,7 +4,7 @@ from contextlib import contextmanager
 import hashlib
 import os
 from pathlib import Path
-from threading import Condition
+from threading import Lock
 import zlib
 
 from fleet import Fleet
@@ -18,30 +18,33 @@ WRITERS = {"tokens": "ops", "plans": "ops", "changes": "ops",
 class Gate:
     """Concurrent readers. Queue writes exclusively at the journal commit boundary."""
     def __init__(self):
-        self.condition = Condition()
-        self.readers = self.pending = 0
-        self.writing = False
+        self.queue = Lock()
+        self.exclusive = Lock()
+        self.counter = Lock()
+        self.readers = 0
 
     @contextmanager
     def access(self, write):
-        with self.condition:
+        # A waiting writer stops new readers from overtaking it. Only the
+        # first reader acquires the resource and the last reader releases it.
+        with self.queue:
             if write:
-                self.pending += 1
-                self.condition.wait_for(lambda: not self.readers and not self.writing)
-                self.pending -= 1
-                self.writing = True
+                self.exclusive.acquire()
             else:
-                self.condition.wait_for(lambda: not self.pending and not self.writing)
-                self.readers += 1
+                with self.counter:
+                    if not self.readers:
+                        self.exclusive.acquire()
+                    self.readers += 1
         try:
             yield
         finally:
-            with self.condition:
-                if write:
-                    self.writing = False
-                else:
+            if write:
+                self.exclusive.release()
+            else:
+                with self.counter:
                     self.readers -= 1
-                self.condition.notify_all()
+                    if not self.readers:
+                        self.exclusive.release()
 
 
 class Archive:
