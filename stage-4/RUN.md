@@ -1,12 +1,12 @@
-# Stage 3 — run instructions
+# Stage 4 — run instructions
 
-Working directory for all commands below: this folder (`stage-3/`).
+Working directory for all commands below: this folder (`stage-4/`).
 
 ## Docker (used by the harness)
 
 ```sh
-docker build -t exposure-stage3 .
-docker run --rm -e PORT=8080 -p 8080:8080 exposure-stage3
+docker build -t exposure-stage4 .
+docker run --rm -e PORT=8080 -p 8080:8080 exposure-stage4
 ```
 
 The service listens on `0.0.0.0:$PORT` (default 8080) and answers

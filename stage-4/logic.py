@@ -23,7 +23,8 @@ ID_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,64}$")
 VER_RE = re.compile(
     r"^(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})$"
 )
-EXPORT_FORMAT = "exposure-stage3-v1"
+EXPORT_FORMAT = "exposure-stage4-v1"
+EXPORT_FORMAT_V3 = "exposure-stage3-v1"
 EXPORT_FORMAT_V2 = "exposure-stage2-v1"
 EXPORT_FORMAT_V1 = "exposure-stage1-v1"
 _UNSET = object()
@@ -365,6 +366,11 @@ def empty_state():
         "freezes": {},
         "asof_floor": 0,
         "exposure_history": {},
+        "acceptances": [],
+        "day_seq_log": [],
+        "seq_counter": 0,
+        "known_floor": 0,
+        "scan_floor": 0,
     }
 
 
@@ -869,7 +875,7 @@ def validate_state_v2_or_raise(st):
                 raise e422()
 
 
-def validate_state_or_raise(st):
+def validate_state_v3_or_raise(st):
     """Deep-validate a stage-2 internal state."""
     if not isinstance(st, dict):
         raise e422()
@@ -1159,6 +1165,379 @@ def validate_state_or_raise(st):
                 raise e422()
 
 
+def validate_state_or_raise(st):
+    """Deep-validate a stage-2 internal state."""
+    if not isinstance(st, dict):
+        raise e422()
+    expected = {
+        "max_day", "teams", "deployments", "special_tokens", "ever_tokens",
+        "releases", "advisories", "exposures", "plans", "idempotency", "freezes",
+        "asof_floor", "exposure_history", "acceptances", "day_seq_log",
+        "seq_counter", "known_floor", "scan_floor",
+    }
+    if set(st.keys()) != expected:
+        raise e422()
+    if not is_int(st["max_day"]) or st["max_day"] < 0:
+        raise e422()
+    if not is_int(st.get("asof_floor")) or st["asof_floor"] < 0 or st["asof_floor"] > st["max_day"]:
+        raise e422()
+    for _fl in ("known_floor", "scan_floor"):
+        if not is_int(st.get(_fl)) or st[_fl] < 0 or st[_fl] > st["max_day"]:
+            raise e422()
+    if not is_int(st.get("seq_counter")) or st["seq_counter"] < 0:
+        raise e422()
+    if not isinstance(st.get("day_seq_log"), list):
+        raise e422()
+    _prev_seq = -1
+    for _ent in st["day_seq_log"]:
+        if not isinstance(_ent, list) or len(_ent) != 2 or not is_int(_ent[0]) or not is_int(_ent[1]):
+            raise e422()
+        if _ent[0] <= _prev_seq or _ent[0] >= st["seq_counter"] or _ent[1] < 0:
+            raise e422()
+        _prev_seq = _ent[0]
+    teams = st["teams"]
+    if not isinstance(teams, dict):
+        raise e422()
+    current_tokens = []
+    for tid, t in teams.items():
+        v_id(tid)
+        if not isinstance(t, dict) or set(t.keys()) != {"team_id", "token"}:
+            raise e422()
+        if t["team_id"] != tid or not is_nonempty_str(t["token"]):
+            raise e422()
+        current_tokens.append(t["token"])
+    sp = st["special_tokens"]
+    if not isinstance(sp, dict) or set(sp.keys()) != {"feed", "scanner", "ops"}:
+        raise e422()
+    for role in ("feed", "scanner", "ops"):
+        v = sp[role]
+        if v is None:
+            if teams:
+                raise e422()
+            continue
+        if not is_nonempty_str(v):
+            raise e422()
+        current_tokens.append(v)
+    if len(current_tokens) != len(set(current_tokens)):
+        raise e422()
+    ever = st["ever_tokens"]
+    if not isinstance(ever, dict):
+        raise e422()
+    for tok, val in ever.items():
+        if not is_nonempty_str(tok) or val != 1 or isinstance(val, bool):
+            raise e422()
+    for tok in current_tokens:
+        if tok not in ever:
+            raise e422()
+    releases = st["releases"]
+    if not isinstance(releases, dict):
+        raise e422()
+    for comp, vers in releases.items():
+        eco, pkg = split_pkey(comp)
+        if eco not in ECOSYSTEMS:
+            raise e422()
+        v_package(pkg)
+        if not isinstance(vers, dict):
+            raise e422()
+        for cid, rel in vers.items():
+            if not isinstance(rel, dict) or set(rel.keys()) != {"text", "day", "yanked_day", "requires"}:
+                raise e422()
+            reqs = rel["requires"]
+            if not isinstance(reqs, list) or len(reqs) > 10:
+                raise e422()
+            seen_req = set()
+            for rq in reqs:
+                if not isinstance(rq, dict) or set(rq.keys()) != {"package", "range"}:
+                    raise e422()
+                v_package(rq["package"])
+                if rq["package"] == pkg or rq["package"] in seen_req:
+                    raise e422()
+                seen_req.add(rq["package"])
+                v_ranges_eco([rq["range"]], eco)
+            v_version_eco(eco, rel["text"])
+            if cid != cid_of(eco, rel["text"]):
+                raise e422()
+            if not is_int(rel["day"]) or rel["day"] < 0:
+                raise e422()
+            yd = rel["yanked_day"]
+            if yd is not None and (not is_int(yd) or yd < rel["day"]):
+                raise e422()
+    advisories = st["advisories"]
+    if not isinstance(advisories, dict):
+        raise e422()
+    for aid, a in advisories.items():
+        v_id(aid)
+        if not isinstance(a, dict) or set(a.keys()) != {
+            "advisory_id", "ecosystem", "package", "ranges", "severity",
+            "likelihood", "published_day", "exploited_day", "amendments",
+            "amended_day", "withdrawn_day", "withdrawn_seq", "published_seq",
+            "exploited_seq", "published_ranges", "published_severity",
+        }:
+            raise e422()
+        if a["advisory_id"] != aid or a["ecosystem"] not in ECOSYSTEMS:
+            raise e422()
+        v_package(a["package"])
+        v_ranges_eco(a["ranges"], a["ecosystem"])
+        if not is_int(a["severity"]) or not (0 <= a["severity"] <= 100):
+            raise e422()
+        if not is_int(a["likelihood"]) or not (0 <= a["likelihood"] <= 1000):
+            raise e422()
+        if not is_int(a["published_day"]) or a["published_day"] < 0:
+            raise e422()
+        ed = a["exploited_day"]
+        if ed is not None and (not is_int(ed) or ed < a["published_day"]):
+            raise e422()
+        if not is_int(a["published_seq"]) or a["published_seq"] < -1:
+            raise e422()
+        v_ranges_eco(a["published_ranges"], a["ecosystem"])
+        if not is_int(a["published_severity"]) or not (0 <= a["published_severity"] <= 100):
+            raise e422()
+        if a["exploited_seq"] is None:
+            if a["exploited_day"] is not None:
+                raise e422()
+        elif not is_int(a["exploited_seq"]) or a["exploited_seq"] < -1:
+            raise e422()
+        ams = a["amendments"]
+        if not isinstance(ams, list):
+            raise e422()
+        _last_am_day = None
+        _last_am_seq = None
+        for am in ams:
+            if not isinstance(am, dict) or set(am.keys()) != {"day", "seq", "ranges", "severity"}:
+                raise e422()
+            if not is_int(am["day"]) or am["day"] < a["published_day"]:
+                raise e422()
+            if not is_int(am["seq"]) or am["seq"] < -1:
+                raise e422()
+            if _last_am_day is not None and (am["day"], am["seq"]) < (_last_am_day, _last_am_seq):
+                raise e422()
+            _last_am_day, _last_am_seq = am["day"], am["seq"]
+            if am["ranges"] is None and am["severity"] is None:
+                raise e422()
+            if am["ranges"] is not None:
+                v_ranges_eco(am["ranges"], a["ecosystem"])
+            if am["severity"] is not None and (not is_int(am["severity"]) or not (0 <= am["severity"] <= 100)):
+                raise e422()
+        if ams:
+            if a["amended_day"] != ams[-1]["day"]:
+                raise e422()
+            _lr = [x for x in ams if x["ranges"] is not None]
+            if _lr and _lr[-1]["ranges"] != a["ranges"]:
+                raise e422()
+            _ls = [x for x in ams if x["severity"] is not None]
+            if _ls and _ls[-1]["severity"] != a["severity"]:
+                raise e422()
+        elif a["amended_day"] is not None:
+            raise e422()
+        if a["withdrawn_day"] is None:
+            if a["withdrawn_seq"] is not None:
+                raise e422()
+        else:
+            if not is_int(a["withdrawn_day"]) or a["withdrawn_day"] < a["published_day"]:
+                raise e422()
+            if not is_int(a["withdrawn_seq"]) or a["withdrawn_seq"] < -1:
+                raise e422()
+            for am in ams:
+                if am["day"] > a["withdrawn_day"]:
+                    raise e422()
+    deps = st["deployments"]
+    if not isinstance(deps, dict):
+        raise e422()
+    for did, d in deps.items():
+        v_id(did)
+        if not isinstance(d, dict) or set(d.keys()) != {
+            "deployment_id", "team_id", "criticality", "windows", "packages",
+            "last_scan_day", "changes", "scan_history", "base_criticality",
+            "base_windows",
+        }:
+            raise e422()
+        if d["deployment_id"] != did or d["team_id"] not in teams:
+            raise e422()
+        v_criticality(d["criticality"])
+        v_windows(d["windows"])
+        v_criticality(d["base_criticality"])
+        v_windows(d["base_windows"])
+        if not isinstance(d["scan_history"], list):
+            raise e422()
+        last_scan_day_seen = -1
+        for sh in d["scan_history"]:
+            if not isinstance(sh, dict) or set(sh.keys()) != {"day", "packages", "seq"}:
+                raise e422()
+            if not is_int(sh["day"]) or sh["day"] < 0 or not is_int(sh["seq"]) or sh["seq"] < -1:
+                raise e422()
+            if not isinstance(sh["packages"], dict):
+                raise e422()
+            for comp2, ver2 in sh["packages"].items():
+                eco2, pkg2 = split_pkey(comp2)
+                if eco2 not in ECOSYSTEMS:
+                    raise e422()
+                v_package(pkg2)
+                v_version_eco(eco2, ver2)
+                if cid_of(eco2, ver2) not in releases.get(comp2, {}):
+                    raise e422()
+        if not isinstance(d["packages"], dict):
+            raise e422()
+        for comp, ver in d["packages"].items():
+            eco, pkg = split_pkey(comp)
+            if eco not in ECOSYSTEMS:
+                raise e422()
+            v_package(pkg)
+            v_version_eco(eco, ver)
+            if cid_of(eco, ver) not in releases.get(comp, {}):
+                raise e422()
+        lsd = d["last_scan_day"]
+        if lsd is not None and (not is_int(lsd) or lsd < 0):
+            raise e422()
+        if not isinstance(d["changes"], list):
+            raise e422()
+        last_day = -1
+        for ch in d["changes"]:
+            if not isinstance(ch, dict) or set(ch.keys()) != {"day", "criticality", "windows", "seq"}:
+                raise e422()
+            if not is_int(ch["seq"]) or ch["seq"] < -1:
+                raise e422()
+            if not is_int(ch["day"]) or ch["day"] < last_day:
+                raise e422()
+            last_day = ch["day"]
+            if ch["criticality"] is None and ch["windows"] is None:
+                raise e422()
+            if ch["criticality"] is not None:
+                v_criticality(ch["criticality"])
+            if ch["windows"] is not None:
+                v_windows(ch["windows"])
+    exposures = st["exposures"]
+    if not isinstance(exposures, dict):
+        raise e422()
+    for did, by_adv in exposures.items():
+        if did not in deps or not isinstance(by_adv, dict):
+            raise e422()
+        for aid, e in by_adv.items():
+            if aid not in advisories or not isinstance(e, dict):
+                raise e422()
+            if set(e.keys()) != {
+                "deployment_id", "advisory_id", "ecosystem", "package",
+                "version", "opened_day", "fix_by",
+            }:
+                raise e422()
+            adv = advisories[aid]
+            dep = deps[did]
+            comp = pkey(adv["ecosystem"], adv["package"])
+            if (
+                e["deployment_id"] != did or e["advisory_id"] != aid
+                or e["ecosystem"] != adv["ecosystem"] or e["package"] != adv["package"]
+                or dep["packages"].get(comp) != e["version"]
+            ):
+                raise e422()
+            v_version_eco(adv["ecosystem"], e["version"])
+            if not any(range_contains_eco(adv["ecosystem"],
+                                           ver_key(adv["ecosystem"], e["version"]), r)
+                       for r in adv["ranges"]):
+                raise e422()
+            if not is_int(e["opened_day"]) or e["opened_day"] < 0:
+                raise e422()
+            if e["fix_by"] != e["opened_day"] + fix_by_delta(adv["severity"]):
+                raise e422()
+    plans = st["plans"]
+    if not isinstance(plans, dict):
+        raise e422()
+    for day_key, p in plans.items():
+        if not isinstance(p, dict) or set(p.keys()) != {"day", "slots", "upgrades"}:
+            raise e422()
+        if not is_int(p["day"]) or p["day"] < 0 or str(p["day"]) != day_key:
+            raise e422()
+        if not is_int(p["slots"]) or not (0 <= p["slots"] <= 1000):
+            raise e422()
+        if not isinstance(p["upgrades"], list):
+            raise e422()
+        seen = set()
+        for u in p["upgrades"]:
+            if not isinstance(u, dict) or set(u.keys()) != {
+                "deployment_id", "ecosystem", "package", "version",
+            }:
+                raise e422()
+            if u["deployment_id"] not in deps or u["ecosystem"] not in ECOSYSTEMS:
+                raise e422()
+            v_package(u["package"])
+            v_version_eco(u["ecosystem"], u["version"])
+            comp = pkey(u["ecosystem"], u["package"])
+            if cid_of(u["ecosystem"], u["version"]) not in releases.get(comp, {}):
+                raise e422()
+            if (u["deployment_id"], comp) in seen:
+                raise e422()
+            seen.add((u["deployment_id"], comp))
+    freezes = st["freezes"]
+    if not isinstance(freezes, dict):
+        raise e422()
+    for did, lst in freezes.items():
+        if did not in deps or not isinstance(lst, list):
+            raise e422()
+        for f in lst:
+            if not isinstance(f, dict) or set(f.keys()) != {"from", "until", "day"}:
+                raise e422()
+            if not is_int(f["from"]) or not is_int(f["until"]) or not is_int(f["day"]):
+                raise e422()
+            if f["from"] < f["day"] or f["until"] < f["from"] or f["day"] < 0:
+                raise e422()
+    hist = st["exposure_history"]
+    if not isinstance(hist, dict):
+        raise e422()
+    for did, by_adv in hist.items():
+        if did not in deps or not isinstance(by_adv, dict):
+            raise e422()
+        for aid, ivs in by_adv.items():
+            if aid not in advisories or not isinstance(ivs, list):
+                raise e422()
+            prev_closed = 0
+            prev_open = None
+            for iv in ivs:
+                if not isinstance(iv, dict) or set(iv.keys()) != {"opened_day", "closed_day"}:
+                    raise e422()
+                if not is_int(iv["opened_day"]) or iv["opened_day"] < 0:
+                    raise e422()
+                if prev_open is not None and iv["opened_day"] < prev_closed:
+                    raise e422()
+                cd = iv["closed_day"]
+                if cd is not None and (not is_int(cd) or cd < iv["opened_day"]):
+                    raise e422()
+                prev_closed = cd if cd is not None else 10**18
+                prev_open = iv["opened_day"]
+    accs = st["acceptances"]
+    if not isinstance(accs, list):
+        raise e422()
+    for acc in accs:
+        if not isinstance(acc, dict) or set(acc.keys()) != {
+            "deployment_id", "advisory_id", "from", "until", "seq",
+        }:
+            raise e422()
+        if acc["deployment_id"] not in deps or acc["advisory_id"] not in advisories:
+            raise e422()
+        if not is_int(acc["from"]) or not is_int(acc["until"]) or not is_int(acc["seq"]):
+            raise e422()
+        if acc["from"] < 0 or acc["until"] < acc["from"] or acc["seq"] < -1:
+            raise e422()
+    idem = st["idempotency"]
+    if not isinstance(idem, dict):
+        raise e422()
+    for caller_key, by_key in idem.items():
+        if not isinstance(caller_key, str) or not isinstance(by_key, dict):
+            raise e422()
+        for k, rec in by_key.items():
+            if not isinstance(k, str) or not (1 <= len(k) <= 200):
+                raise e422()
+            if not isinstance(rec, dict) or set(rec.keys()) != {
+                "path", "fingerprint", "status", "response",
+            }:
+                raise e422()
+            if not isinstance(rec["path"], str) or not rec["path"].startswith("/"):
+                raise e422()
+            if not isinstance(rec["fingerprint"], str):
+                raise e422()
+            if not is_int(rec["status"]) or not (100 <= rec["status"] <= 599):
+                raise e422()
+            if not isinstance(rec["response"], dict):
+                raise e422()
+
+
 # ------------------------------------------------------------------- service
 class Service:
     def __init__(self, state=None, persist=None):
@@ -1166,10 +1545,13 @@ class Service:
         self.persist = persist if persist is not None else (lambda event: None)
         self._version = 0
         self._summary_cache = None
+        self._current_seq = None
         self._asof_perm = {}
         self._asof_frontier = {}
         self._asof_summary_perm = {}
         self._asof_summary_frontier = {}
+        self._known_rows_cache = {}
+        self._known_summary_cache = {}
 
     # ------------------------------------------------------------- helpers
     def max_day(self):
@@ -1256,63 +1638,177 @@ class Service:
             "likelihood": adv["likelihood"],
             "published_day": adv["published_day"],
             "exploited_day": adv["exploited_day"],
+            "amended_day": adv.get("amended_day"),
+            "withdrawn_day": adv.get("withdrawn_day"),
         }
 
     def error_body(self, code):
         return {"error": {"code": code, "message": code}}
 
-    def _history_open(self, dep_id, aid, opened_day, fix_by):
-        by_adv = self.state["exposure_history"].setdefault(dep_id, {})
-        by_adv.setdefault(aid, []).append(
-            {"opened_day": opened_day, "fix_by": fix_by, "closed_day": None})
-
-    def _history_close(self, dep_id, aid, day):
-        ivs = self.state["exposure_history"].get(dep_id, {}).get(aid)
-        if ivs and ivs[-1]["closed_day"] is None:
-            ivs[-1]["closed_day"] = day
-
-    def recompute_deployment(self, dep_id, event_day):
-        st = self.state
-        dep = st["deployments"][dep_id]
-        open_map = st["exposures"].setdefault(dep_id, {})
-        # close exposures that no longer hold
-        for aid in list(open_map.keys()):
-            adv = st["advisories"].get(aid)
-            ver = dep["packages"].get(pkey(adv["ecosystem"], adv["package"])) if adv else None
-            if adv is None or ver is None or not any(
-                range_contains_eco(adv["ecosystem"], ver_key(adv["ecosystem"], ver), r)
-                for r in adv["ranges"]
-            ):
-                del open_map[aid]
-                self._history_close(dep_id, aid, event_day)
-        # open new / update version of continuing
-        for aid, adv in st["advisories"].items():
-            ver = dep["packages"].get(pkey(adv["ecosystem"], adv["package"]))
-            if ver is None:
+    def _runs_at_moment(self, dep, moment, seq_cutoff=None):
+        best = None
+        best_key = None
+        for idx, entry in enumerate(dep["scan_history"]):
+            if seq_cutoff is not None and entry["seq"] >= seq_cutoff:
                 continue
-            if any(range_contains_eco(adv["ecosystem"], ver_key(adv["ecosystem"], ver), r)
-                   for r in adv["ranges"]):
-                if aid in open_map:
-                    open_map[aid]["version"] = ver
-                else:
-                    open_map[aid] = {
-                        "deployment_id": dep_id,
-                        "advisory_id": aid,
-                        "ecosystem": adv["ecosystem"],
-                        "package": adv["package"],
-                        "version": ver,
-                        "opened_day": event_day,
-                        "fix_by": event_day + fix_by_delta(adv["severity"]),
-                    }
-                    self._history_open(dep_id, aid, event_day,
-                                       event_day + fix_by_delta(adv["severity"]))
+            key = (entry["day"], entry["seq"], idx)
+            if key <= moment and (best_key is None or key >= best_key):
+                best = entry
+                best_key = key
+        return dict(best["packages"]) if best is not None else {}
+
+    def _adv_at(self, adv, moment, seq_cutoff=None):
+        """(ranges, severity) of adv at moment (day,seq,sub), or None if it
+        covers nothing then (before publication / after withdrawal)."""
+        if seq_cutoff is not None and adv["published_seq"] >= seq_cutoff:
+            return None
+        if (adv["published_day"], adv["published_seq"], 0) > moment:
+            return None
+        if adv["withdrawn_day"] is not None:
+            if seq_cutoff is None or adv["withdrawn_seq"] < seq_cutoff:
+                if (adv["withdrawn_day"], adv["withdrawn_seq"], 999) <= moment:
+                    return None
+        ranges = adv["published_ranges"]
+        severity = adv["published_severity"]
+        ams = sorted(adv["amendments"], key=lambda a: (a["day"], a["seq"]))
+        for i, am in enumerate(ams):
+            if seq_cutoff is not None and am["seq"] >= seq_cutoff:
+                continue
+            if (am["day"], am["seq"], 100 + i) <= moment:
+                if am["ranges"] is not None:
+                    ranges = am["ranges"]
+                if am["severity"] is not None:
+                    severity = am["severity"]
+        return (ranges, severity)
+
+    def _compute_intervals(self, dep_id, adv_id, seq_cutoff=None):
+        dep = self.state["deployments"][dep_id]
+        adv = self.state["advisories"][adv_id]
+        comp = pkey(adv["ecosystem"], adv["package"])
+        eco = adv["ecosystem"]
+        seg_entries = []
+        for idx, entry in enumerate(dep["scan_history"]):
+            if seq_cutoff is not None and entry["seq"] >= seq_cutoff:
+                continue
+            seg_entries.append(((entry["day"], entry["seq"], idx),
+                                entry["packages"].get(comp)))
+        seg_entries.sort(key=lambda t: t[0])
+        segments = []
+        for moment, val in seg_entries:
+            if not segments or segments[-1][1] != val:
+                segments.append((moment, val))
+        moments = set(m for m, _v in segments)
+
+        def _adv_moment(day, seq, sub):
+            if seq_cutoff is not None and seq >= seq_cutoff:
+                return None
+            return (day, seq, sub)
+
+        pm = _adv_moment(adv["published_day"], adv["published_seq"], 0)
+        if pm is not None:
+            moments.add(pm)
+        ams = sorted(adv["amendments"], key=lambda a: (a["day"], a["seq"]))
+        for i, am in enumerate(ams):
+            mm = _adv_moment(am["day"], am["seq"], 100 + i)
+            if mm is not None:
+                moments.add(mm)
+        if adv["withdrawn_day"] is not None:
+            wm = _adv_moment(adv["withdrawn_day"], adv["withdrawn_seq"], 999)
+            if wm is not None:
+                moments.add(wm)
+        intervals = []
+        holding = False
+        start_day = None
+        seg_idx = -1
+        for moment in sorted(moments):
+            while seg_idx + 1 < len(segments) and segments[seg_idx + 1][0] <= moment:
+                seg_idx += 1
+            val = segments[seg_idx][1] if seg_idx >= 0 else None
+            state_at = self._adv_at(adv, moment, seq_cutoff)
+            h = False
+            if state_at is not None and val is not None:
+                h = any(range_contains_eco(eco, ver_key(eco, val), r) for r in state_at[0])
+            if h and not holding:
+                start_day = moment[0]
+                holding = True
+            elif not h and holding:
+                intervals.append({"opened_day": start_day, "closed_day": moment[0]})
+                holding = False
+        if holding:
+            intervals.append({"opened_day": start_day, "closed_day": None})
+        return intervals
+
+    def _sync_pair(self, dep_id, adv_id):
+        st = self.state
+        adv = st["advisories"].get(adv_id)
+        if adv is None:
+            return
+        intervals = self._compute_intervals(dep_id, adv_id, None)
+        hist = st["exposure_history"]
+        if intervals:
+            hist.setdefault(dep_id, {})[adv_id] = intervals
+        elif dep_id in hist:
+            hist[dep_id].pop(adv_id, None)
+            if not hist[dep_id]:
+                hist.pop(dep_id, None)
+        open_map = st["exposures"].setdefault(dep_id, {})
+        comp = pkey(adv["ecosystem"], adv["package"])
+        dep = st["deployments"][dep_id]
+        ver = dep["packages"].get(comp)
+        if intervals and intervals[-1]["closed_day"] is None and ver is not None:
+            opened = intervals[-1]["opened_day"]
+            open_map[adv_id] = {
+                "deployment_id": dep_id,
+                "advisory_id": adv_id,
+                "ecosystem": adv["ecosystem"],
+                "package": adv["package"],
+                "version": ver,
+                "opened_day": opened,
+                "fix_by": opened + fix_by_delta(adv["severity"]),
+            }
+        else:
+            open_map.pop(adv_id, None)
         if not open_map:
             st["exposures"].pop(dep_id, None)
 
-    def exposure_obj(self, exp, adv, via=None):
+    def _sync_dep_comps(self, dep_id, comps):
+        by_comp = {}
+        for aid, adv in self.state["advisories"].items():
+            by_comp.setdefault(pkey(adv["ecosystem"], adv["package"]), []).append(aid)
+        for comp in comps:
+            for aid in by_comp.get(comp, []):
+                self._sync_pair(dep_id, aid)
+
+    def _accepted_until(self, dep_id, adv_id, day, seq_cutoff=None):
+        best = None
+        for acc in self.state["acceptances"]:
+            if seq_cutoff is not None and acc["seq"] >= seq_cutoff:
+                continue
+            if acc["deployment_id"] == dep_id and acc["advisory_id"] == adv_id \
+                    and acc["from"] <= day <= acc["until"]:
+                if best is None or acc["until"] > best:
+                    best = acc["until"]
+        return best
+
+    def _accepted_map(self, day, seq_cutoff=None):
+        out = {}
+        for acc in self.state["acceptances"]:
+            if seq_cutoff is not None and acc["seq"] >= seq_cutoff:
+                continue
+            if acc["from"] <= day <= acc["until"]:
+                k = (acc["deployment_id"], acc["advisory_id"])
+                if k not in out or acc["until"] > out[k]:
+                    out[k] = acc["until"]
+        return out
+
+    def exposure_obj(self, exp, adv, via=None, accepted_until=_UNSET):
         if via is None:
             dep = self.state["deployments"].get(exp["deployment_id"])
             via = self.via_for(dep["packages"], pkey(exp["ecosystem"], exp["package"])) if dep else []
+        if accepted_until is _UNSET:
+            accepted_until = self._accepted_until(
+                exp["deployment_id"], exp["advisory_id"], self.max_day(), None)
+        fix_by = exp["opened_day"] + fix_by_delta(adv["severity"])
         return {
             "deployment_id": exp["deployment_id"],
             "advisory_id": exp["advisory_id"],
@@ -1320,10 +1816,11 @@ class Service:
             "package": exp["package"],
             "version": exp["version"],
             "via": via,
+            "accepted_until": accepted_until,
             "opened_day": exp["opened_day"],
-            "fix_by": exp["fix_by"],
+            "fix_by": fix_by,
             "exploited": adv["exploited_day"] is not None,
-            "overdue": self.max_day() > exp["fix_by"],
+            "overdue": accepted_until is None and self.max_day() > fix_by,
         }
 
     def requires_of(self, comp, version_text):
@@ -1371,18 +1868,30 @@ class Service:
             return []
         return self._via_from_index(self._via_index(packages), target_comp)
 
-    def _runs_at(self, dep, as_of):
-        for entry in reversed(dep["scan_history"]):
-            if entry["day"] <= as_of:
-                return entry["packages"], entry["day"]
-        return {}, None
+    def _runs_at(self, dep, as_of, seq_cutoff=None):
+        best = None
+        best_key = None
+        for idx, entry in enumerate(dep["scan_history"]):
+            if seq_cutoff is not None and entry["seq"] >= seq_cutoff:
+                continue
+            if entry["day"] > as_of:
+                continue
+            key = (entry["day"], entry["seq"], idx)
+            if best_key is None or key >= best_key:
+                best = entry
+                best_key = key
+        if best is None:
+            return {}, None
+        return best["packages"], best["day"]
 
-    def _crit_windows_at(self, dep, as_of):
+    def _crit_windows_at(self, dep, as_of, seq_cutoff=None):
         crit = dep["base_criticality"]
         windows = list(dep["base_windows"])
-        for ch in dep["changes"]:
+        for ch in sorted(dep["changes"], key=lambda c: (c["day"], c["seq"])):
             if ch["day"] > as_of:
-                break
+                continue
+            if seq_cutoff is not None and ch["seq"] >= seq_cutoff:
+                continue
             if ch["criticality"] is not None:
                 crit = ch["criticality"]
             if ch["windows"] is not None:
@@ -1400,6 +1909,27 @@ class Service:
         if v < 0 or v > self.max_day() or v < self.state["asof_floor"]:
             raise e422()
         return v
+
+    def _parse_known(self, query, as_of):
+        """Returns (known_value, cutoff_seq) or (None, None) if absent.
+        cutoff_seq is None when no accepted request has day>known yet."""
+        if "known" not in query:
+            return None, None
+        if as_of is None:
+            raise e422()
+        raw_vals = query["known"]
+        raw = raw_vals[0] if raw_vals else ""
+        if re.match(r"^-?[0-9]+$", raw) is None:
+            raise e422()
+        kv = int(raw)
+        if kv < as_of or kv > self.max_day() or kv < self.state["known_floor"]:
+            raise e422()
+        cutoff = None
+        for seq, d in self.state["day_seq_log"]:
+            if d > kv:
+                cutoff = seq
+                break
+        return kv, cutoff
 
     def _deployment_obj_at(self, dep, as_of):
         crit, windows = self._crit_windows_at(dep, as_of)
@@ -1424,7 +1954,17 @@ class Service:
         self._asof_summary_perm.clear()
         self._asof_summary_frontier.clear()
 
-    def _historical_rows_cached(self, as_of):
+    def _historical_rows_cached(self, as_of, known=None, cutoff=None):
+        if known is not None:
+            ckey = (as_of, known, cutoff if cutoff is not None else -2)
+            if ckey in self._known_rows_cache:
+                return self._known_rows_cache[ckey]
+            rows = self._historical_rows(as_of, cutoff)
+            if len(self._known_rows_cache) >= 32:
+                self._known_rows_cache.clear()
+                self._known_summary_cache.clear()
+            self._known_rows_cache[ckey] = rows
+            return rows
         if as_of in self._asof_perm:
             return self._asof_perm[as_of]
         if as_of < self.max_day():
@@ -1442,39 +1982,103 @@ class Service:
         self._asof_frontier[key] = rows
         return rows
 
-    def _historical_rows(self, as_of):
-        """[(dep_id, adv_id, row_dict, adv, fix_by, dep)] open at end of as_of."""
+    def _historical_rows(self, as_of, seq_cutoff=None):
+        """[(dep_id, adv_id, row_dict, adv, fix_by, dep)] open at end of as_of.
+        seq_cutoff None: as known now (stored intervals).  Otherwise the
+        known view: intervals recomputed from timelines filtered by seq."""
         rows = []
-        hist = self.state["exposure_history"]
-        for dep_id in sorted(hist.keys()):
-            dep = self.state["deployments"][dep_id]
-            runs, _lsd = self._runs_at(dep, as_of)
-            via_cache = {}
-            via_index = self._via_index(runs) if runs else ( {}, set())
-            for aid in sorted(hist[dep_id].keys()):
-                adv = self.state["advisories"][aid]
-                for iv in hist[dep_id][aid]:
-                    if iv["opened_day"] <= as_of and (iv["closed_day"] is None or iv["closed_day"] > as_of):
-                        comp = pkey(adv["ecosystem"], adv["package"])
-                        ver = runs.get(comp)
-                        if ver is None:
+        INF = 10 ** 18
+        if seq_cutoff is None:
+            hist = self.state["exposure_history"]
+            for dep_id in sorted(hist.keys()):
+                dep = self.state["deployments"][dep_id]
+                runs, _lsd = self._runs_at(dep, as_of)
+                via_index = self._via_index(runs) if runs else ({}, set())
+                for aid in sorted(hist[dep_id].keys()):
+                    adv = self.state["advisories"][aid]
+                    for iv in hist[dep_id][aid]:
+                        if iv["opened_day"] <= as_of and (iv["closed_day"] is None or iv["closed_day"] > as_of):
+                            comp = pkey(adv["ecosystem"], adv["package"])
+                            ver = runs.get(comp)
+                            if ver is None:
+                                break
+                            at = self._adv_at(adv, (as_of, INF, INF), None)
+                            if at is None:
+                                break
+                            fix_by = iv["opened_day"] + fix_by_delta(at[1])
+                            acc_until = self._accepted_until(dep_id, aid, as_of, None)
+                            row = {
+                                "deployment_id": dep_id,
+                                "advisory_id": aid,
+                                "ecosystem": adv["ecosystem"],
+                                "package": adv["package"],
+                                "version": ver,
+                                "via": self._via_from_index(via_index, comp),
+                                "accepted_until": acc_until,
+                                "opened_day": iv["opened_day"],
+                                "fix_by": fix_by,
+                                "exploited": adv["exploited_day"] is not None and adv["exploited_day"] <= as_of,
+                                "overdue": acc_until is None and as_of > fix_by,
+                            }
+                            rows.append((dep_id, aid, row, adv, fix_by, dep))
                             break
-                        if comp not in via_cache:
-                            via_cache[comp] = self._via_from_index(via_index, comp)
-                        row = {
-                            "deployment_id": dep_id,
-                            "advisory_id": aid,
-                            "ecosystem": adv["ecosystem"],
-                            "package": adv["package"],
-                            "version": ver,
-                            "via": via_cache[comp],
-                            "opened_day": iv["opened_day"],
-                            "fix_by": iv["fix_by"],
-                            "exploited": adv["exploited_day"] is not None and adv["exploited_day"] <= as_of,
-                            "overdue": as_of > iv["fix_by"],
-                        }
-                        rows.append((dep_id, aid, row, adv, iv["fix_by"], dep))
+            return rows
+        # known view: recompute intervals from seq-filtered timelines
+        adv_by_comp = {}
+        for aid2, adv2 in self.state["advisories"].items():
+            adv_by_comp.setdefault(pkey(adv2["ecosystem"], adv2["package"]), []).append(aid2)
+        for dep_id in sorted(self.state["deployments"].keys()):
+            dep = self.state["deployments"][dep_id]
+            runs, _lsd = self._runs_at(dep, as_of, seq_cutoff)
+            if not runs:
+                continue
+            via_index = self._via_index(runs)
+            comps = set()
+            for entry in dep["scan_history"]:
+                if entry["seq"] < seq_cutoff or seq_cutoff is None:
+                    comps.update(entry["packages"].keys())
+            cand_aids = set()
+            for comp in comps:
+                cand_aids.update(adv_by_comp.get(comp, []))
+            for aid in sorted(cand_aids):
+                adv = self.state["advisories"][aid]
+                comp = pkey(adv["ecosystem"], adv["package"])
+                ver = runs.get(comp)
+                if ver is None:
+                    continue
+                covering = None
+                for iv in self._compute_intervals(dep_id, aid, seq_cutoff):
+                    if iv["opened_day"] <= as_of and (iv["closed_day"] is None or iv["closed_day"] > as_of):
+                        covering = iv
                         break
+                if covering is None:
+                    continue
+                at = self._adv_at(adv, (as_of, INF, INF), seq_cutoff)
+                if at is None:
+                    continue
+                fix_by = covering["opened_day"] + fix_by_delta(at[1])
+                acc_until = self._accepted_until(dep_id, aid, as_of, seq_cutoff)
+                exploited = (
+                    adv["exploited_day"] is not None
+                    and adv["exploited_seq"] is not None
+                    and adv["exploited_seq"] < seq_cutoff
+                    and adv["exploited_day"] <= as_of
+                )
+                row = {
+                    "deployment_id": dep_id,
+                    "advisory_id": aid,
+                    "ecosystem": adv["ecosystem"],
+                    "package": adv["package"],
+                    "version": ver,
+                    "via": self._via_from_index(via_index, comp),
+                    "accepted_until": acc_until,
+                    "opened_day": covering["opened_day"],
+                    "fix_by": fix_by,
+                    "exploited": exploited,
+                    "overdue": acc_until is None and as_of > fix_by,
+                }
+                rows.append((dep_id, aid, row, adv, fix_by, dep))
+        rows.sort(key=lambda t: (t[0], t[1]))
         return rows
 
     @staticmethod
@@ -1487,8 +2091,11 @@ class Service:
         return w
 
     # ----------------------------------------------------- idempotent flow
+    def _seq(self):
+        return self._current_seq if self._current_seq is not None else -1
+
     def idempotent(self, caller, token, path, body, headers, replay,
-                   validate, execute):
+                   validate, execute, stale_min_day=None):
         """validate(body)->data; execute(data)->(status,obj) applying effects.
 
         Refusals returned by execute (status>=400) are recorded too.
@@ -1505,6 +2112,8 @@ class Service:
                 return rec["status"], copy.deepcopy(rec["response"])
             return 409, self.error_body("idempotency_key_reuse")
 
+        seq_used = self.state["seq_counter"]
+
         def finalize(status, obj):
             by_key[key] = {
                 "path": path,
@@ -1512,6 +2121,9 @@ class Service:
                 "status": status,
                 "response": copy.deepcopy(obj),
             }
+            if status in (200, 201):
+                self.state["seq_counter"] = seq_used + 1
+                self.state["day_seq_log"].append([seq_used, data["day"]])
             if not replay:
                 self.persist({
                     "type": "req",
@@ -1526,10 +2138,15 @@ class Service:
             return status, obj
 
         day = data["day"]
-        if day < self.max_day():
-            return finalize(409, self.error_body("stale_time"))
-        status, obj = execute(data)
-        return finalize(status, obj)
+        min_day = stale_min_day if stale_min_day is not None else self.max_day()
+        self._current_seq = seq_used
+        try:
+            if day < min_day:
+                return finalize(409, self.error_body("stale_time"))
+            status, obj = execute(data)
+            return finalize(status, obj)
+        finally:
+            self._current_seq = None
 
     def touch_day(self, day):
         # every successful mutation calls this; bump version for caches
@@ -1582,6 +2199,12 @@ class Service:
             route, path_id = "changes", seg[1]
         elif seg == ["exposures"] and method == "GET":
             route = "exposures"
+        elif len(seg) == 3 and seg[0] == "advisories" and seg[2] == "amendments" and method == "POST":
+            route, path_id = "amendments", seg[1]
+        elif len(seg) == 3 and seg[0] == "advisories" and seg[2] == "withdrawal" and method == "POST":
+            route, path_id = "withdrawal", seg[1]
+        elif seg == ["acceptances"] and method == "POST":
+            route = "acceptances"
         elif seg == ["yanks"] and method == "POST":
             route = "yanks"
         elif seg == ["freezes"] and method == "POST":
@@ -1609,6 +2232,9 @@ class Service:
             "summary": {"ops"},
             "yanks": {"feed"},
             "freezes": {"team", "ops"},
+            "amendments": {"feed"},
+            "withdrawal": {"feed"},
+            "acceptances": {"team", "ops"},
         }[route]
         self.require_role(caller, allowed)
 
@@ -1624,7 +2250,7 @@ class Service:
             if route == "get_deployment" and caller["kind"] == "team" \
                     and dep["team_id"] != caller["team_id"]:
                 raise e404()
-        if route in ("get_advisory", "exploited"):
+        if route in ("get_advisory", "exploited", "amendments", "withdrawal"):
             adv = st["advisories"].get(path_id)
             if adv is None:
                 raise e404()
@@ -1638,7 +2264,9 @@ class Service:
         if route == "get_advisory":
             return 200, {"advisory": self.advisory_obj(adv)}
         if route == "summary":
-            return 200, self._summary(self._parse_as_of(query))
+            _asof = self._parse_as_of(query)
+            _known, _cutoff = self._parse_known(query, _asof)
+            return 200, self._summary(_asof, _known, _cutoff)
         if route == "exposures":
             return 200, self._exposures(caller, query)
 
@@ -1709,41 +2337,41 @@ class Service:
                     "ranges": d["ranges"], "severity": d["severity"],
                     "likelihood": d["likelihood"],
                     "published_day": d["day"], "exploited_day": None,
+                    "published_ranges": copy.deepcopy(d["ranges"]),
+                    "published_severity": d["severity"],
+                    "amendments": [], "amended_day": None,
+                    "withdrawn_day": None, "withdrawn_seq": None,
+                    "published_seq": self._seq(), "exploited_seq": None,
                 }
                 st["advisories"][d["advisory_id"]] = adv_obj
                 comp = pkey(d["ecosystem"], d["package"])
-                for dep_id in list(st["deployments"].keys()):
-                    dobj = st["deployments"][dep_id]
-                    ver = dobj["packages"].get(comp)
-                    if ver is not None and any(
-                        range_contains_eco(d["ecosystem"], ver_key(d["ecosystem"], ver), r)
-                        for r in d["ranges"]
-                    ):
-                        om = st["exposures"].setdefault(dep_id, {})
-                        om[d["advisory_id"]] = {
-                            "deployment_id": dep_id,
-                            "advisory_id": d["advisory_id"],
-                            "ecosystem": d["ecosystem"],
-                            "package": d["package"],
-                            "version": ver,
-                            "opened_day": d["day"],
-                            "fix_by": d["day"] + fix_by_delta(d["severity"]),
-                        }
-                        self._history_open(dep_id, d["advisory_id"], d["day"],
-                                           d["day"] + fix_by_delta(d["severity"]))
                 self.touch_day(d["day"])
+                for dep_id in list(st["deployments"].keys()):
+                    if comp in st["deployments"][dep_id]["packages"]:
+                        self._sync_pair(dep_id, d["advisory_id"])
                 return 201, {"advisory": self.advisory_obj(adv_obj)}
             return self.idempotent(caller, token, path, body, headers, replay, validate, execute)
 
         if route == "exploited":
             def validate(b):
-                require_fields(b, {"day"})
-                return {"day": v_day(b)}
+                require_fields(b, {"day"}, {"since"})
+                day = v_day(b)
+                since = None
+                if "since" in b:
+                    since = b["since"]
+                    if not is_int(since) or since < 0 or since > day:
+                        raise e422()
+                return {"day": day, "since": since}
 
             def execute(d):
+                if adv["withdrawn_day"] is not None:
+                    return 409, self.error_body("withdrawn")
                 if adv["exploited_day"] is not None:
                     return 409, self.error_body("already_exploited")
-                adv["exploited_day"] = d["day"]
+                if d["since"] is not None and d["since"] < adv["published_day"]:
+                    return 409, self.error_body("before_publication")
+                adv["exploited_day"] = d["since"] if d["since"] is not None else d["day"]
+                adv["exploited_seq"] = self._seq()
                 self.touch_day(d["day"])
                 return 200, {"advisory": self.advisory_obj(adv)}
             return self.idempotent(caller, token, path, body, headers, replay, validate, execute)
@@ -1776,17 +2404,23 @@ class Service:
                     comp = pkey(it["ecosystem"], it["package"])
                     if cid_of(it["ecosystem"], it["version"]) not in st["releases"].get(comp, {}):
                         return 409, self.error_body("unknown_release")
-                dep["packages"] = {
+                old_latest = dict(dep["packages"])
+                inserted = {
                     pkey(it["ecosystem"], it["package"]): it["version"]
                     for it in d["packages"]
                 }
                 dep["scan_history"].append(
-                    {"day": d["day"], "packages": dict(dep["packages"])})
-                dep["last_scan_day"] = d["day"]
+                    {"day": d["day"], "seq": self._seq(), "packages": dict(inserted)})
+                new_latest = self._runs_at_moment(dep, (10 ** 18, 10 ** 18, 10 ** 18), None)
+                dep["packages"] = new_latest
+                if dep["last_scan_day"] is None or d["day"] > dep["last_scan_day"]:
+                    dep["last_scan_day"] = d["day"]
                 self.touch_day(d["day"])
-                self.recompute_deployment(dep["deployment_id"], d["day"])
+                affected = set(old_latest) | set(new_latest) | set(inserted)
+                self._sync_dep_comps(dep["deployment_id"], affected)
                 return 200, {"deployment": self.deployment_obj(dep)}
-            return self.idempotent(caller, token, path, body, headers, replay, validate, execute)
+            return self.idempotent(caller, token, path, body, headers, replay, validate, execute,
+                                   stale_min_day=max(st["scan_floor"], st["max_day"] - 14))
 
         if route == "yanks":
             def validate(b):
@@ -1856,6 +2490,7 @@ class Service:
                 dep["changes"].append({
                     "day": d["day"], "criticality": d["criticality"],
                     "windows": list(d["windows"]) if d["windows"] is not None else None,
+                    "seq": self._seq(),
                 })
                 self.touch_day(d["day"])
                 return 200, {"deployment": self.deployment_obj(dep)}
@@ -1902,6 +2537,88 @@ class Service:
                 st["ever_tokens"][d["token"]] = 1
                 self.touch_day(d["day"])
                 return 200, {"token": token_obj}
+            return self.idempotent(caller, token, path, body, headers, replay, validate, execute)
+
+        if route == "amendments":
+            def validate(b):
+                require_fields(b, {"day"}, {"ranges", "severity"})
+                if "ranges" not in b and "severity" not in b:
+                    raise e422()
+                out = {"day": v_day(b), "ranges": None, "severity": None}
+                if "ranges" in b:
+                    out["ranges"] = v_ranges_eco(b["ranges"], adv["ecosystem"])
+                if "severity" in b:
+                    sev = b["severity"]
+                    if not is_int(sev) or not (0 <= sev <= 100):
+                        raise e422()
+                    out["severity"] = sev
+                return out
+
+            def execute(d):
+                if adv["withdrawn_day"] is not None:
+                    return 409, self.error_body("withdrawn")
+                adv["amendments"].append({
+                    "day": d["day"], "seq": self._seq(),
+                    "ranges": copy.deepcopy(d["ranges"]) if d["ranges"] is not None else None,
+                    "severity": d["severity"],
+                })
+                adv["amended_day"] = d["day"]
+                if d["ranges"] is not None:
+                    adv["ranges"] = copy.deepcopy(d["ranges"])
+                if d["severity"] is not None:
+                    adv["severity"] = d["severity"]
+                self.touch_day(d["day"])
+                for dep_id in list(st["deployments"].keys()):
+                    self._sync_pair(dep_id, adv["advisory_id"])
+                return 200, {"advisory": self.advisory_obj(adv)}
+            return self.idempotent(caller, token, path, body, headers, replay, validate, execute)
+
+        if route == "withdrawal":
+            def validate(b):
+                require_fields(b, {"day"})
+                return {"day": v_day(b)}
+
+            def execute(d):
+                if adv["withdrawn_day"] is not None:
+                    return 409, self.error_body("withdrawn")
+                adv["withdrawn_day"] = d["day"]
+                adv["withdrawn_seq"] = self._seq()
+                self.touch_day(d["day"])
+                for dep_id in list(st["deployments"].keys()):
+                    self._sync_pair(dep_id, adv["advisory_id"])
+                return 200, {"advisory": self.advisory_obj(adv)}
+            return self.idempotent(caller, token, path, body, headers, replay, validate, execute)
+
+        if route == "acceptances":
+            def validate(b):
+                require_fields(b, {"deployment_id", "advisory_id", "until", "day"})
+                day = v_day(b)
+                until = b["until"]
+                if not is_int(until) or until < 0 or until < day:
+                    raise e422()
+                return {"deployment_id": v_id(b["deployment_id"]),
+                        "advisory_id": v_id(b["advisory_id"]),
+                        "until": until, "day": day}
+
+            def execute(d):
+                adep = st["deployments"].get(d["deployment_id"])
+                if adep is None:
+                    return 404, self.error_body("not_found")
+                if caller["kind"] == "team" and adep["team_id"] != caller["team_id"]:
+                    return 404, self.error_body("not_found")
+                if d["advisory_id"] not in st["exposures"].get(d["deployment_id"], {}):
+                    return 409, self.error_body("not_exposed")
+                st["acceptances"].append({
+                    "deployment_id": d["deployment_id"],
+                    "advisory_id": d["advisory_id"],
+                    "from": d["day"], "until": d["until"], "seq": self._seq(),
+                })
+                self.touch_day(d["day"])
+                return 201, {"acceptance": {
+                    "deployment_id": d["deployment_id"],
+                    "advisory_id": d["advisory_id"],
+                    "from": d["day"], "until": d["until"],
+                }}
             return self.idempotent(caller, token, path, body, headers, replay, validate, execute)
 
         if route == "plans":
@@ -2034,18 +2751,81 @@ class Service:
         if doc["format"] == EXPORT_FORMAT:
             validate_state_or_raise(state)
             return copy.deepcopy(state)
+        if doc["format"] == EXPORT_FORMAT_V3:
+            validate_state_v3_or_raise(state)
+            converted = self._convert_v3_to_v4(state)
+            validate_state_or_raise(converted)
+            return converted
         if doc["format"] == EXPORT_FORMAT_V2:
             validate_state_v2_or_raise(state)
-            converted = self._convert_v2_state(state)
+            v3state = self._convert_v2_state(state)
+            converted = self._convert_v3_to_v4(v3state)
             validate_state_or_raise(converted)
             return converted
         if doc["format"] == EXPORT_FORMAT_V1:
             validate_state_v1_or_raise(state)
             v2state = self._convert_v1_state(state)
-            converted = self._convert_v2_state(v2state)
+            v3state = self._convert_v2_state(v2state)
+            converted = self._convert_v3_to_v4(v3state)
             validate_state_or_raise(converted)
             return converted
         raise e422()
+
+    def _convert_v3_to_v4(self, v3):
+        """Stage-3 state -> stage-4 state (no amendments/withdrawals/
+        acceptances; floors set to the document's highest day)."""
+        st = empty_state()
+        st["max_day"] = v3["max_day"]
+        st["teams"] = copy.deepcopy(v3["teams"])
+        st["special_tokens"] = copy.deepcopy(v3["special_tokens"])
+        st["ever_tokens"] = copy.deepcopy(v3["ever_tokens"])
+        st["releases"] = copy.deepcopy(v3["releases"])
+        st["advisories"] = {}
+        for aid, a in v3["advisories"].items():
+            na = copy.deepcopy(a)
+            na["published_ranges"] = copy.deepcopy(a["ranges"])
+            na["published_severity"] = a["severity"]
+            na["amendments"] = []
+            na["amended_day"] = None
+            na["withdrawn_day"] = None
+            na["withdrawn_seq"] = None
+            na["published_seq"] = -1
+            na["exploited_seq"] = -1 if a["exploited_day"] is not None else None
+            st["advisories"][aid] = na
+        deps = {}
+        for did, d in v3["deployments"].items():
+            nd = copy.deepcopy(d)
+            nd["scan_history"] = [
+                {"day": e["day"], "seq": -1, "packages": copy.deepcopy(e["packages"])}
+                for e in d["scan_history"]
+            ]
+            nd["changes"] = [
+                {"day": c["day"], "criticality": c["criticality"],
+                 "windows": copy.deepcopy(c["windows"]), "seq": -1}
+                for c in d["changes"]
+            ]
+            deps[did] = nd
+        st["deployments"] = deps
+        st["exposures"] = copy.deepcopy(v3["exposures"])
+        hist = {}
+        for did, by_adv in v3["exposure_history"].items():
+            hist[did] = {}
+            for aid, ivs in by_adv.items():
+                hist[did][aid] = [
+                    {"opened_day": iv["opened_day"], "closed_day": iv["closed_day"]}
+                    for iv in ivs
+                ]
+        st["exposure_history"] = hist
+        st["plans"] = copy.deepcopy(v3["plans"])
+        st["freezes"] = copy.deepcopy(v3["freezes"])
+        st["idempotency"] = copy.deepcopy(v3["idempotency"])
+        st["asof_floor"] = v3["asof_floor"]
+        st["known_floor"] = v3["max_day"]
+        st["scan_floor"] = v3["max_day"]
+        st["acceptances"] = []
+        st["day_seq_log"] = []
+        st["seq_counter"] = 0
+        return st
 
     def _convert_v2_state(self, v2):
         """Stage-2 state -> stage-3 state (releases require nothing,
@@ -2156,8 +2936,36 @@ class Service:
         return st
 
     # ------------------------------------------------------------ summary
-    def _summary(self, as_of=None):
+    def _summary(self, as_of=None, known=None, cutoff=None):
         if as_of is not None:
+            if known is not None:
+                ckey = (as_of, known, cutoff if cutoff is not None else -2)
+                if ckey in self._known_summary_cache:
+                    return dict(self._known_summary_cache[ckey])
+                rows = self._historical_rows_cached(as_of, known, cutoff)
+                crit_cache = {}
+                risk = 0
+                overdue = 0
+                exploited_open = 0
+                for dep_id, aid, row, adv, fix_by, dep in rows:
+                    if dep_id not in crit_cache:
+                        crit_cache[dep_id] = self._crit_windows_at(dep, as_of, cutoff)[0]
+                    if row["overdue"]:
+                        overdue += 1
+                    if row["exploited"]:
+                        exploited_open += 1
+                    if row["accepted_until"] is None:
+                        _at = self._adv_at(adv, (as_of, 10 ** 18, 10 ** 18), cutoff)
+                        _sev = _at[1] if _at is not None else adv["published_severity"]
+                        risk += self.weight_on(crit_cache[dep_id], _sev,
+                                               adv["exploited_day"] if (adv["exploited_seq"] is not None and (cutoff is None or adv["exploited_seq"] < cutoff)) else None,
+                                               fix_by, as_of)
+                result = {"day": as_of, "open_exposures": len(rows), "overdue": overdue,
+                          "exploited_open": exploited_open, "risk": risk}
+                if len(self._known_summary_cache) >= 32:
+                    self._known_summary_cache.clear()
+                self._known_summary_cache[ckey] = result
+                return dict(result)
             if as_of in self._asof_summary_perm:
                 return dict(self._asof_summary_perm[as_of])
             skey = (self._version, as_of)
@@ -2175,8 +2983,11 @@ class Service:
                     overdue += 1
                 if row["exploited"]:
                     exploited_open += 1
-                risk += self.weight_on(crit_cache[dep_id], adv["severity"],
-                                       adv["exploited_day"], fix_by, as_of)
+                if row["accepted_until"] is None:
+                    _at = self._adv_at(adv, (as_of, 10 ** 18, 10 ** 18), None)
+                    _sev = _at[1] if _at is not None else adv["published_severity"]
+                    risk += self.weight_on(crit_cache[dep_id], _sev,
+                                           adv["exploited_day"], fix_by, as_of)
             result = {"day": as_of, "open_exposures": len(rows), "overdue": overdue,
                       "exploited_open": exploited_open, "risk": risk}
             if as_of < self.max_day():
@@ -2192,6 +3003,7 @@ class Service:
         if self._summary_cache is not None and self._summary_cache[0] == cache_key:
             return dict(self._summary_cache[1])
         st = self.state
+        acc_map = self._accepted_map(day, None)
         open_count = 0
         overdue = 0
         exploited_open = 0
@@ -2201,12 +3013,15 @@ class Service:
             for aid, exp in by_adv.items():
                 adv = st["advisories"][aid]
                 open_count += 1
-                if day > exp["fix_by"]:
+                fix_by = exp["opened_day"] + fix_by_delta(adv["severity"])
+                is_acc = (dep_id, aid) in acc_map
+                if not is_acc and day > fix_by:
                     overdue += 1
                 if adv["exploited_day"] is not None:
                     exploited_open += 1
-                risk += self.weight_on(dep["criticality"], adv["severity"],
-                                       adv["exploited_day"], exp["fix_by"], day)
+                if not is_acc:
+                    risk += self.weight_on(dep["criticality"], adv["severity"],
+                                           adv["exploited_day"], fix_by, day)
         result = {
             "day": day,
             "open_exposures": open_count,
@@ -2248,10 +3063,11 @@ class Service:
                 raise e422()
             after = (parts[0], parts[1])
         as_of = self._parse_as_of(query)
+        known_val, known_cutoff = self._parse_known(query, as_of)
         if as_of is not None:
             page = []
             has_more = False
-            for dep_id, aid, row, adv, fix_by, dep in self._historical_rows_cached(as_of):
+            for dep_id, aid, row, adv, fix_by, dep in self._historical_rows_cached(as_of, known_val, known_cutoff):
                 if caller["kind"] == "team" and dep["team_id"] != caller["team_id"]:
                     continue
                 if dep_filter is not None and dep_id != dep_filter:
@@ -2324,7 +3140,7 @@ class Service:
                                 "keys": [e["key"] for e in entries]}
         adv_by_comp = {}
         for adv in st["advisories"].values():
-            if adv["published_day"] > day:
+            if adv["published_day"] > day or adv.get("withdrawn_day") is not None:
                 continue
             adv_by_comp.setdefault(pkey(adv["ecosystem"], adv["package"]), []).append(adv)
         pkg_adv_info = {}
@@ -2367,6 +3183,8 @@ class Service:
             stored = st["exposures"].get(dep["deployment_id"], {})
             out = []
             for adv, merged in adv_info(comp):
+                if self._accepted_until(dep["deployment_id"], adv["advisory_id"], day, None) is not None:
+                    continue
                 if any(range_contains_eco(eco, curt, r) for r in adv["ranges"]):
                     exp = stored.get(adv["advisory_id"])
                     if exp is not None:
@@ -2412,6 +3230,8 @@ class Service:
             for adv, merged, fix_by in open_list:
                 w = 0
                 for t in range(day, day + horizon):
+                    if self._accepted_until(dep["deployment_id"], adv["advisory_id"], t, None) is not None:
+                        continue
                     w += self.weight_on(dep["criticality"], adv["severity"],
                                         adv["exploited_day"], fix_by, t)
                 cur = ci + 1
