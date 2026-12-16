@@ -2,12 +2,10 @@
 import hashlib
 import json
 import re
-from functools import lru_cache
+from versions import key, version, ECOSYSTEMS
 
 ID = re.compile(r"[A-Za-z0-9_.:-]{1,64}")
 PACKAGE = re.compile(r"[a-z0-9][a-z0-9-]{0,63}")
-PART = r"(?:0|[1-9][0-9]{0,8})"
-VERSION = re.compile(rf"{PART}\.{PART}\.{PART}")
 
 
 class Problem(Exception):
@@ -58,15 +56,19 @@ def name(value, pattern=ID):
     require(type(value) is str and pattern.fullmatch(value))
 
 
-@lru_cache(16384)
-def version(v):
-    name(v, VERSION)
-    return tuple(map(int, v.split(".")))
+def package(row):
+    name(row["package"], PACKAGE)
+    eco, _ = key(row)
+    require(eco in ECOSYSTEMS)
+    return eco
 
 
-def valid_version(v):
+def valid_version(eco, v):
     require(type(v) is str)
-    return version(v)
+    try:
+        return version(eco, v)
+    except ValueError:
+        raise Problem() from None
 
 
 def secret(token):
@@ -121,13 +123,13 @@ def reset(body, restoring=False):
 def validate(action, body, restoring=False):
     require(type(body) is dict)
     number(body.get("day"))
-    if action == "releases":
-        fields(body, "package version day")
-        name(body["package"], PACKAGE)
-        valid_version(body["version"])
+    if action in ("releases", "yanks"):
+        fields(body, "package version day", "ecosystem")
+        eco = package(body)
+        valid_version(eco, body["version"])
     elif action == "advisories":
-        fields(body, "package advisory_id ranges severity likelihood day")
-        name(body["package"], PACKAGE)
+        fields(body, "package advisory_id ranges severity likelihood day", "ecosystem")
+        eco = package(body)
         name(body["advisory_id"])
         number(body["severity"], 0, 100)
         number(body["likelihood"], 0, 1000)
@@ -136,10 +138,10 @@ def validate(action, body, restoring=False):
             fields(span, "introduced fixed")
             lo, hi = span["introduced"], span["fixed"]
             if lo is not None:
-                valid_version(lo)
+                valid_version(eco, lo)
             if hi is not None:
-                valid_version(hi)
-            require(lo is None or hi is None or version(lo) < version(hi))
+                valid_version(eco, hi)
+            require(lo is None or hi is None or version(eco, lo) < version(eco, hi))
     elif action == "exploited":
         fields(body, "day")
     elif action == "scans":
@@ -147,11 +149,15 @@ def validate(action, body, restoring=False):
         array(body["packages"])
         seen = set()
         for item in body["packages"]:
-            fields(item, "package version")
-            name(item["package"], PACKAGE)
-            valid_version(item["version"])
-            require(item["package"] not in seen)
-            seen.add(item["package"])
+            fields(item, "package version", "ecosystem")
+            valid_version(package(item), item["version"])
+            require(key(item) not in seen)
+            seen.add(key(item))
+    elif action == "freezes":
+        fields(body, "day deployment_id from until")
+        name(body["deployment_id"])
+        number(body["from"], body["day"])
+        number(body["until"], body["from"])
     elif action == "changes":
         fields(body, "day", "criticality windows")
         require(len(body) > 1)
