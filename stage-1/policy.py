@@ -34,21 +34,18 @@ def targets(releases, advisories):
     return choices
 
 
-def forecast(adv, day):
-    if adv["exploited_day"] is not None:
-        return adv["severity"] * 10000
-    age = day - adv["published_day"]
-    return adv["severity"] * (1000 + 4 * adv["likelihood"] * 12 // (12 + age))
-
-
 def plan(state, day, slots):
     if not slots:
         return []
     ranked, options, cache = [], {}, {}
-    costs = {a: forecast(adv, day) for a, adv in state.advisories.items()}
+    costs = {a: adv["severity"] * (10 if adv["exploited_day"] is not None else 1)
+             for a, adv in state.advisories.items()}
     for d, row in state.deployments.items():
         if day % 7 not in row["windows"]:
             continue
+        # A missed slot is more costly if the next window is far away.
+        wait = min((w - day - 1) % 7 + 1 for w in row["windows"])
+        priority = row["criticality"] * (10 + wait)
         groups = defaultdict(dict)
         for a, (_, due) in state.open[d].items():
             groups[state.advisories[a]["package"]][a] = due
@@ -77,7 +74,7 @@ def plan(state, day, slots):
                 cache[key] = best
             if cache[key] is not None:
                 gain, _, v = cache[key]
-                ranked.append((-gain * row["criticality"], d, package, v))
+                ranked.append((-gain * priority, d, package, v))
     ranked.sort()
     return [dict(deployment_id=d, package=p, version=v)
             for _, d, p, v in ranked[:slots]]
