@@ -57,7 +57,7 @@ class Handler(BaseHTTPRequestHandler):
         write = self.command == "POST"
         store = self.server.store
         if not write and path == "/health":
-            return 200, b'{"ready":true}'
+            return 200, b'{"status":"ok"}'
         if write and path == "/_test/reset":
             initial = parse(raw)
             reset(initial)
