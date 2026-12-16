@@ -95,16 +95,17 @@ class Handler(BaseHTTPRequestHandler):
                 keys = self.headers.get_all("Idempotency-Key", [])
                 require(len(keys) == 1 and 1 <= len(keys[0]) <= 200)
                 return store.submit(actor, keys[0], action, target, body)
+            params = parse_qsl(query, keep_blank_values=True)
+            require(len(dict(params)) == len(params))
+            params = dict(params)
             if action == "advisories":
                 result = {"advisory": fleet.advisories[target]}
             elif action == "deployments":
-                result = {"deployment": fleet.deployments[target]}
+                result = {"deployment": fleet.deployment(target, fleet.as_of(params))}
             elif action == "summary":
-                result = fleet.summary()
+                result = fleet.summary(fleet.as_of(params))
             else:
-                params = parse_qsl(query, keep_blank_values=True)
-                require(len(dict(params)) == len(params))
-                result = fleet.exposures(actor, dict(params))
+                result = fleet.exposures(actor, params)
             return 200, encode(result)
 
     def handle_request(self):

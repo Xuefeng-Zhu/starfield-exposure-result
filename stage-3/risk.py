@@ -32,24 +32,30 @@ class Risk:
     def severity(self, mask):
         return sum((mask & plane).bit_count() << i for i, plane in enumerate(self.planes))
 
-    def weight(self, mask):
+    def weight(self, mask, flags=None):
         if not mask:
             return 0
-        return self.severity(mask) + 9 * self.severity(mask & self.exploited)
+        return self.severity(mask) + 9 * self.severity(mask & (self.exploited if flags is None else flags))
 
-    def summary(self, day, deployments):
+    def summary(self, day, deployments, history, flags):
         total = late = flagged = risk = 0
-        for d, groups in self.deadlines.items():
+        for d, row in deployments.items():
+            past = history.at(d, day)
+            if past:
+                row = past.row
+                dates = past.deadlines
+            else:
+                dates = (pair for group in self.deadlines.get(d, {}).values()
+                         for pair in group.items())
             active = overdue = 0
-            for dates in groups.values():
-                for due, mask in dates.items():
-                    active |= mask
-                    if day > due:
-                        overdue |= mask
+            for due, mask in dates:
+                active |= mask
+                if day > due:
+                    overdue |= mask
             total += active.bit_count()
             late += overdue.bit_count()
-            flagged += (active & self.exploited).bit_count()
-            risk += deployments[d]["criticality"] * (
-                self.weight(active) + 4 * self.weight(overdue))
+            flagged += (active & flags).bit_count()
+            risk += row["criticality"] * (
+                self.weight(active, flags) + 4 * self.weight(overdue, flags))
         return dict(day=day, open_exposures=total, overdue=late,
                     exploited_open=flagged, risk=risk)

@@ -120,13 +120,32 @@ def reset(body, restoring=False):
         settings(row)
 
 
+def bounds(eco, span):
+    fields(span, "introduced fixed")
+    lo, hi = span["introduced"], span["fixed"]
+    lower = None if lo is None else valid_version(eco, lo)
+    upper = None if hi is None else valid_version(eco, hi)
+    require(lower is None or upper is None or lower < upper)
+    return lower, upper
+
+
 def validate(action, body, restoring=False):
     require(type(body) is dict)
     number(body.get("day"))
     if action in ("releases", "yanks"):
-        fields(body, "package version day", "ecosystem")
+        fields(body, "package version day", "ecosystem requires" if action == "releases" else "ecosystem")
         eco = package(body)
         valid_version(eco, body["version"])
+        if "requires" in body:
+            array(body["requires"], 0, 10)
+            names = {body["package"]}
+            for requirement in body["requires"]:
+                fields(requirement, "package range")
+                dep = requirement["package"]
+                name(dep, PACKAGE)
+                require(dep not in names)
+                names.add(dep)
+                bounds(eco, requirement["range"])
     elif action == "advisories":
         fields(body, "package advisory_id ranges severity likelihood day", "ecosystem")
         eco = package(body)
@@ -135,13 +154,7 @@ def validate(action, body, restoring=False):
         number(body["likelihood"], 0, 1000)
         array(body["ranges"], 1, 10)
         for span in body["ranges"]:
-            fields(span, "introduced fixed")
-            lo, hi = span["introduced"], span["fixed"]
-            if lo is not None:
-                valid_version(eco, lo)
-            if hi is not None:
-                valid_version(eco, hi)
-            require(lo is None or hi is None or version(eco, lo) < version(eco, hi))
+            bounds(eco, span)
     elif action == "exploited":
         fields(body, "day")
     elif action == "scans":

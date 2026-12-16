@@ -1,9 +1,10 @@
 """Current projections of the reset and the durable stream of writes."""
 from collections import defaultdict
 
+from history import History, origins
 from policy import plan
 from risk import Risk
-from schema import Problem, require, ID, encode
+from schema import Problem, require, ID, encode, bounds
 from versions import ECOSYSTEMS, key, named, version
 
 
@@ -39,6 +40,9 @@ class Fleet:
         self.deployments = {}
         self.inventory = {}
         self.open = {}
+        self.history = History()
+        self.via = {}
+        self.needs = {}
         self.risk = Risk()
         self.by_package = defaultdict(dict)
         self.releases = defaultdict(dict)
@@ -58,6 +62,7 @@ class Fleet:
                 self.deployments[d] = dict(row, packages=[], last_scan_day=None)
                 self.inventory[d] = {}
                 self.open[d] = {}
+                self.via[d] = {}
         self.callers = {token: actor for actor, token in self.tokens.items()}
         self.used = set(self.callers)
 
@@ -74,6 +79,7 @@ class Fleet:
         held = self.open[d]
         old = self.inventory[d]
         day = body["day"]
+        self.history.before(self, d, day)
         for p in old.keys() | inventory.keys():
             if old.get(p) == inventory.get(p):
                 continue
@@ -85,6 +91,8 @@ class Fleet:
                         self.risk.add(d, p, aid, due)
                 elif aid in held:
                     self.risk.remove(d, p, aid, held.pop(aid)[1])
+        if old != inventory:
+            self.via[d] = origins(inventory, self.needs)
         self.inventory[d] = inventory
         self.deployments[d].update(last_scan_day=day, packages=sorted(
             map(named, body["packages"]), key=key))
@@ -123,7 +131,12 @@ class Fleet:
             if order in self.releases[package]:
                 conflict("already_released")
             self.releases[package][order] = body["version"]
-            return 201, {"release": named(body)}
+            requires = body.get("requires", [])
+            if requires:
+                eco = package[0]
+                self.needs[package, order] = {
+                    (eco, req["package"]): bounds(eco, req["range"]) for req in requires}
+            return 201, {"release": dict(named(body), requires=requires)}
         if action == "advisories":
             aid, package = body["advisory_id"], key(body)
             if aid in self.advisories:
@@ -135,6 +148,7 @@ class Fleet:
             due = deadline(day, adv["severity"])
             for d, inventory in self.inventory.items():
                 if package in inventory and matches(inventory[package], adv):
+                    self.history.before(self, d, day)
                     self.open[d][aid] = day, due
                     self.risk.add(d, package, aid, due)
             return 201, {"advisory": adv}
@@ -154,6 +168,7 @@ class Fleet:
         if action == "scans":
             self.scan(target, body)
         else:
+            self.history.before(self, target, day)
             self.deployments[target].update({k: v for k, v in body.items() if k != "day"})
         return 200, {"deployment": self.deployments[target]}
 
@@ -175,8 +190,21 @@ class Fleet:
         self.replies[identity] = signature, answer
         return answer, True
 
+    def as_of(self, query):
+        if "as_of" not in query:
+            return self.day
+        value = query["as_of"]
+        require(value.isascii() and value.isdecimal())
+        day = int(value)
+        require(self.history.floor <= day <= self.day)
+        return day
+
+    def deployment(self, d, day):
+        past = self.history.at(d, day)
+        return past.row if past else self.deployments[d]
+
     def exposures(self, actor, query):
-        require(query.keys() <= {"limit", "after", "deployment_id", "ecosystem"})
+        require(query.keys() <= {"limit", "after", "deployment_id", "ecosystem", "as_of"})
         eco = query.get("ecosystem")
         require(eco is None or eco in ECOSYSTEMS)
         if "deployment_id" in query:
@@ -193,11 +221,16 @@ class Fleet:
         if "after" in query:
             cursor = tuple(query["after"].split("/"))
             require(len(cursor) == 2 and all(ID.fullmatch(x) for x in cursor))
+        day = self.as_of(query)
         rows = []
         for d in deployments:
             if d < cursor[0] or actor not in ("ops", "team/" + self.deployments[d]["team_id"]):
                 continue
-            for a in sorted(self.open[d]):
+            past = self.history.at(d, day)
+            held = past.opened if past else self.open[d]
+            inventory = past.inventory if past else self.inventory[d]
+            via = past.via if past else self.via[d]
+            for a in sorted(held):
                 if (d, a) <= cursor:
                     continue
                 adv = self.advisories[a]
@@ -205,15 +238,22 @@ class Fleet:
                     continue
                 if len(rows) == limit:
                     return dict(exposures=rows, has_more=True)
-                opened, due = self.open[d][a]
+                opened, due = held[a]
                 p = key(adv)
                 rows.append(dict(deployment_id=d, advisory_id=a, ecosystem=p[0], package=p[1],
-                                 version=self.inventory[d][p], opened_day=opened,
-                                 fix_by=due, exploited=adv["exploited_day"] is not None,
-                                 overdue=self.day > due))
+                                 version=inventory[p], via=via[p], opened_day=opened,
+                                 fix_by=due, exploited=adv["exploited_day"] is not None and adv["exploited_day"] <= day,
+                                 overdue=day > due))
         return dict(exposures=rows, has_more=False)
 
-    def summary(self):
-        if self.summary_cache is None:
-            self.summary_cache = self.risk.summary(self.day, self.deployments)
-        return self.summary_cache
+    def summary(self, day):
+        if day == self.day and self.summary_cache is not None:
+            return self.summary_cache
+        flags = self.risk.exploited
+        if day != self.day:
+            flags = sum(self.risk.bit[a] for a, adv in self.advisories.items()
+                        if adv["exploited_day"] is not None and adv["exploited_day"] <= day)
+        result = self.risk.summary(day, self.deployments, self.history, flags)
+        if day == self.day:
+            self.summary_cache = result
+        return result
