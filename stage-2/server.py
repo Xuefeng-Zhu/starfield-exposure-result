@@ -5,7 +5,7 @@ import sys
 from urllib.parse import unquote, parse_qsl
 
 from fleet import Fleet
-from journal import Journal, restore, WRITERS
+from journal import Journal, restore, allowed, header
 from schema import Problem, encode, parse, require, reset, secret, validate
 
 READERS = {"summary": ("ops",), "advisories": ("ops",),
@@ -15,7 +15,7 @@ READERS = {"summary": ("ops",), "advisories": ("ops",),
 def route(path, write):
     parts = path.split("/")[1:]
     if write:
-        if len(parts) == 1 and parts[0] in ("tokens", "releases", "plans", "advisories"):
+        if len(parts) == 1 and parts[0] in ("tokens", "releases", "plans", "advisories", "yanks", "freezes"):
             return parts[0], None
         if len(parts) == 3 and (parts[0], parts[2]) in {
                 ("deployments", "scans"), ("deployments", "changes"), ("advisories", "exploited")}:
@@ -61,7 +61,7 @@ class Handler(BaseHTTPRequestHandler):
         if write and path == "/_test/reset":
             initial = parse(raw)
             reset(initial)
-            store.replace(Fleet(initial), encode(initial) + b"\n")
+            store.replace(Fleet(initial), header(initial))
             return 204, b""
         if write and path == "/_test/import":
             store.replace(*restore(parse(raw)))
@@ -76,8 +76,8 @@ class Handler(BaseHTTPRequestHandler):
             if actor is None:
                 raise Problem(401, "unauthenticated")
             action, target = route(path, write)
-            allowed = (WRITERS[action],) if write else READERS[action]
-            if actor.split("/")[0] not in allowed:
+            permitted = allowed(actor, action) if write else actor.split("/")[0] in READERS[action]
+            if not permitted:
                 raise Problem(403, "forbidden")
             if target is not None:
                 if action in ("advisories", "exploited"):

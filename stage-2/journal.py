@@ -8,12 +8,30 @@ from threading import Lock
 import zlib
 
 from fleet import Fleet
-from schema import Problem, encode, parse, require, reset, validate
+from schema import Problem, encode, parse, require, reset, validate, fields, number
 
 
 WRITERS = {"tokens": "ops", "plans": "ops", "changes": "ops",
            "releases": "feed", "advisories": "feed", "exploited": "feed",
-           "scans": "scanner"}
+           "scans": "scanner", "yanks": "feed", "freezes": ("team", "ops")}
+
+
+def allowed(actor, action):
+    roles = WRITERS[action]
+    return actor.split("/")[0] in roles if isinstance(roles, tuple) else actor == roles
+
+
+def header(initial, legacy=0):
+    return encode({"initial": initial, "legacy": legacy}) + b"\n"
+
+
+def migrate(raw):
+    if not raw:
+        return raw
+    first, _, events = raw.partition(b"\n")
+    return header(parse(first), events.count(b"\n")) + events
+
+
 
 class Gate:
     """Concurrent readers. Queue writes exclusively at the journal commit boundary."""
@@ -60,7 +78,7 @@ class Archive:
 
     def export(self):
         packed = bytes(self.chunks) + self.compressor.copy().flush()
-        return encode(dict(format="exposure-1", history=base64.b64encode(packed).decode(),
+        return encode(dict(format="exposure-2", history=base64.b64encode(packed).decode(),
                            sha256=self.digest.hexdigest()))
 
 
@@ -69,13 +87,18 @@ def replay(raw):
         return Fleet()
     require(raw.endswith(b"\n"))
     lines = iter(raw.splitlines())
-    initial = parse(next(lines))
+    meta = parse(next(lines))
+    fields(meta, "initial legacy")
+    initial, legacy = meta["initial"], meta["legacy"]
+    number(legacy, 0, raw.count(b"\n") - 1)
     reset(initial, restoring=True)
     fleet = Fleet(initial)
-    for line in lines:
-        actor, key, action, target, body = parse(line)
+    for index, line in enumerate(lines):
+        record = parse(line)
+        require(type(record) is list)
+        actor, key, action, target, body = record
         require(isinstance(key, str) and 1 <= len(key) <= 200)
-        require(actor == WRITERS[action])
+        require(actor in fleet.tokens and allowed(actor, action))
         if action in ("changes", "scans"):
             require(target in fleet.deployments)
         elif action == "exploited":
@@ -83,7 +106,10 @@ def replay(raw):
         else:
             require(target is None)
         validate(action, body, restoring=True)
-        _, fresh = fleet.write(actor, key, action, target, body)
+        if index < legacy:
+            require(action not in ("freezes", "yanks") and "ecosystem" not in body)
+            require(all("ecosystem" not in item for item in body.get("packages", ())))
+        _, fresh = fleet.write(actor, key, action, target, body, legacy=index < legacy)
         require(fresh)
     return fleet
 
@@ -91,12 +117,14 @@ def replay(raw):
 def restore(doc):
     try:
         require(type(doc) is dict and set(doc) == {"format", "history", "sha256"})
-        require(doc["format"] == "exposure-1" and type(doc["history"]) is str)
+        require(doc["format"] in ("exposure-1", "exposure-2") and type(doc["history"]) is str)
         packed = base64.b64decode(doc["history"], validate=True)
         decoder = zlib.decompressobj()
         raw = decoder.decompress(packed, 512 * 1024 * 1024)
         require(decoder.eof and not decoder.unused_data)
         require(hashlib.sha256(raw).hexdigest() == doc["sha256"])
+        if doc["format"] == "exposure-1":
+            raw = migrate(raw)
         return replay(raw), raw
     except (ValueError, TypeError, KeyError, IndexError, AttributeError, zlib.error, Problem):
         raise Problem() from None
