@@ -1166,6 +1166,10 @@ class Service:
         self.persist = persist if persist is not None else (lambda event: None)
         self._version = 0
         self._summary_cache = None
+        self._asof_perm = {}
+        self._asof_frontier = {}
+        self._asof_summary_perm = {}
+        self._asof_summary_frontier = {}
 
     # ------------------------------------------------------------- helpers
     def max_day(self):
@@ -1331,12 +1335,7 @@ class Service:
             return []
         return [(pkey(eco, rq["package"]), rq["range"]) for rq in rel["requires"]]
 
-    def via_for(self, packages, target_comp):
-        """Top-level package names reaching target_comp by following listed
-        requirements among run packages (packages: comp -> version text)."""
-        if target_comp not in packages:
-            return []
-        # edges comp -> required comps (only between run packages)
+    def _via_index(self, packages):
         preds = {}
         required_by_other = set()
         for comp, ver in packages.items():
@@ -1345,7 +1344,14 @@ class Service:
                     preds.setdefault(rcomp, set()).add(comp)
                     if rcomp != comp:
                         required_by_other.add(rcomp)
-        # ancestors of target (including itself) via reverse BFS
+        top = set(packages.keys()) - required_by_other
+        return preds, top
+
+    @staticmethod
+    def _via_from_index(index, target_comp):
+        if target_comp is None:
+            return []
+        preds, top = index
         seen = {target_comp}
         stack = [target_comp]
         while stack:
@@ -1354,17 +1360,16 @@ class Service:
                 if pre not in seen:
                     seen.add(pre)
                     stack.append(pre)
-        names = []
-        seen_names = set()
+        names = set()
         for comp in seen:
-            if comp in required_by_other:
-                continue
-            _eco, pkg = split_pkey(comp)
-            if pkg not in seen_names:
-                seen_names.add(pkg)
-                names.append(pkg)
-        names.sort()
-        return names
+            if comp in top:
+                names.add(split_pkey(comp)[1])
+        return sorted(names)
+
+    def via_for(self, packages, target_comp):
+        if target_comp not in packages:
+            return []
+        return self._via_from_index(self._via_index(packages), target_comp)
 
     def _runs_at(self, dep, as_of):
         for entry in reversed(dep["scan_history"]):
@@ -1413,6 +1418,30 @@ class Service:
             "last_scan_day": last_day,
         }
 
+    def _clear_asof_caches(self):
+        self._asof_perm.clear()
+        self._asof_frontier.clear()
+        self._asof_summary_perm.clear()
+        self._asof_summary_frontier.clear()
+
+    def _historical_rows_cached(self, as_of):
+        if as_of in self._asof_perm:
+            return self._asof_perm[as_of]
+        if as_of < self.max_day():
+            rows = self._historical_rows(as_of)
+            if len(self._asof_perm) >= 32:
+                self._asof_perm.clear()
+                self._asof_summary_perm.clear()
+            self._asof_perm[as_of] = rows
+            return rows
+        key = (self._version, as_of)
+        if key in self._asof_frontier:
+            return self._asof_frontier[key]
+        rows = self._historical_rows(as_of)
+        self._asof_frontier.clear()
+        self._asof_frontier[key] = rows
+        return rows
+
     def _historical_rows(self, as_of):
         """[(dep_id, adv_id, row_dict, adv, fix_by, dep)] open at end of as_of."""
         rows = []
@@ -1421,6 +1450,7 @@ class Service:
             dep = self.state["deployments"][dep_id]
             runs, _lsd = self._runs_at(dep, as_of)
             via_cache = {}
+            via_index = self._via_index(runs) if runs else ( {}, set())
             for aid in sorted(hist[dep_id].keys()):
                 adv = self.state["advisories"][aid]
                 for iv in hist[dep_id][aid]:
@@ -1430,7 +1460,7 @@ class Service:
                         if ver is None:
                             break
                         if comp not in via_cache:
-                            via_cache[comp] = self.via_for(runs, comp)
+                            via_cache[comp] = self._via_from_index(via_index, comp)
                         row = {
                             "deployment_id": dep_id,
                             "advisory_id": aid,
@@ -1902,6 +1932,7 @@ class Service:
             fresh = self._state_from_reset(body)
             self.state = fresh
             self._version += 1
+            self._clear_asof_caches()
             if not replay:
                 self.persist({"type": "replace", "state": copy.deepcopy(fresh)})
             return 204, None
@@ -1914,6 +1945,7 @@ class Service:
             state = self._state_from_import(doc)
             self.state = state
             self._version += 1
+            self._clear_asof_caches()
             if not replay:
                 self.persist({"type": "replace", "state": copy.deepcopy(state)})
             return 204, None
@@ -2126,7 +2158,12 @@ class Service:
     # ------------------------------------------------------------ summary
     def _summary(self, as_of=None):
         if as_of is not None:
-            rows = self._historical_rows(as_of)
+            if as_of in self._asof_summary_perm:
+                return dict(self._asof_summary_perm[as_of])
+            skey = (self._version, as_of)
+            if as_of >= self.max_day() and skey in self._asof_summary_frontier:
+                return dict(self._asof_summary_frontier[skey])
+            rows = self._historical_rows_cached(as_of)
             crit_cache = {}
             risk = 0
             overdue = 0
@@ -2140,8 +2177,16 @@ class Service:
                     exploited_open += 1
                 risk += self.weight_on(crit_cache[dep_id], adv["severity"],
                                        adv["exploited_day"], fix_by, as_of)
-            return {"day": as_of, "open_exposures": len(rows), "overdue": overdue,
-                    "exploited_open": exploited_open, "risk": risk}
+            result = {"day": as_of, "open_exposures": len(rows), "overdue": overdue,
+                      "exploited_open": exploited_open, "risk": risk}
+            if as_of < self.max_day():
+                if len(self._asof_summary_perm) >= 32:
+                    self._asof_summary_perm.clear()
+                self._asof_summary_perm[as_of] = result
+            else:
+                self._asof_summary_frontier.clear()
+                self._asof_summary_frontier[skey] = result
+            return dict(result)
         day = self.max_day()
         cache_key = (self._version, day)
         if self._summary_cache is not None and self._summary_cache[0] == cache_key:
@@ -2204,8 +2249,9 @@ class Service:
             after = (parts[0], parts[1])
         as_of = self._parse_as_of(query)
         if as_of is not None:
-            rows = []
-            for dep_id, aid, row, adv, fix_by, dep in self._historical_rows(as_of):
+            page = []
+            has_more = False
+            for dep_id, aid, row, adv, fix_by, dep in self._historical_rows_cached(as_of):
                 if caller["kind"] == "team" and dep["team_id"] != caller["team_id"]:
                     continue
                 if dep_filter is not None and dep_id != dep_filter:
@@ -2214,8 +2260,11 @@ class Service:
                     continue
                 if after is not None and not ((dep_id, aid) > after):
                     continue
-                rows.append(row)
-            return {"exposures": rows[:limit], "has_more": len(rows) > limit}
+                if len(page) >= limit:
+                    has_more = True
+                    break
+                page.append(row)
+            return {"exposures": page, "has_more": has_more}
         page = []
         has_more = False
         via_cache = {}
