@@ -1,4 +1,5 @@
 """Current projections of the reset and the durable stream of writes."""
+from bisect import insort
 from collections import defaultdict
 
 from history import History, origins
@@ -74,37 +75,125 @@ class Fleet:
             raise Problem(404, "not_found")
         return row
 
-    def scan(self, d, body):
-        inventory = {key(item): item["version"] for item in body["packages"]}
-        if any(version(p[0], v) not in self.releases.get(p, ()) for p, v in inventory.items()):
-            conflict("unknown_release")
+    def reconcile(self, d, package, aid, adv, v, day):
         held = self.open[d]
-        old = self.inventory[d]
-        day = body["day"]
+        old = held.get(aid)
+        new = None
+        if adv and adv["withdrawn_day"] is None and v is not None and matches(v, adv):
+            opened = old[0] if old else day
+            new = opened, deadline(opened, adv["severity"])
+        if new == old:
+            return
         self.history.before(self, d, day)
-        for p in old.keys() | inventory.keys():
-            if old.get(p) == inventory.get(p):
-                continue
-            for aid, adv in self.by_package.get(p, {}).items():
-                if p in inventory and matches(inventory[p], adv):
-                    if aid not in held:
-                        due = deadline(day, adv["severity"])
-                        held[aid] = day, due
-                        self.transitions.update((due - 4, due + 1))
-                        self.risk.add(d, p, aid, due)
-                elif aid in held:
-                    self.risk.remove(d, p, aid, held.pop(aid)[1])
+        if old:
+            self.risk.remove(d, package, aid, old[1])
+            del held[aid]
+        if new:
+            held[aid] = new
+            self.transitions.update((new[1] - 4, new[1] + 1))
+            self.risk.add(d, package, aid, new[1])
+
+    def apply_event(self, d, day, seq, action, data, historical=False):
+        old = self.inventory[d]
+        if action == "revision":
+            p = key(data)
+            if p in old:
+                self.reconcile(d, p, data["advisory_id"], data, old[p], day)
+            return
+        self.history.before(self, d, day)
+        if action == "changes":
+            if any(self.deployments[d][k] != v for k, v in data.items()):
+                self.plan_cache.clear()
+                self.deployments[d].update(data)
+            return
+        inventory = data
         if old != inventory:
+            for p in old.keys() | inventory.keys():
+                if old.get(p) == inventory.get(p):
+                    continue
+                for aid, adv in self.by_package.get(p, {}).items():
+                    if historical:
+                        adv = self.history.revision(aid, (day, seq))
+                    self.reconcile(d, p, aid, adv, inventory.get(p), day)
             self.plan_cache.clear()
             self.via[d] = origins(inventory, self.needs)
-        self.inventory[d] = inventory
-        self.deployments[d].update(last_scan_day=day, packages=sorted(
-            map(named, body["packages"]), key=key))
+            self.inventory[d] = inventory
+            self.deployments[d]["packages"] = [
+                dict(ecosystem=p[0], package=p[1], version=v) for p, v in sorted(inventory.items())]
+        self.deployments[d]["last_scan_day"] = day
 
-    def apply(self, action, target, body, actor="ops"):
+    def update_deployment(self, d, action, body):
         day = body["day"]
-        if day < self.day:
+        if action == "scans":
+            data = {key(item): item["version"] for item in body["packages"]}
+            if any(version(p[0], v) not in self.releases.get(p, ()) for p, v in data.items()):
+                conflict("unknown_release")
+        else:
+            data = {k: v for k, v in body.items() if k != "day"}
+        event = day, len(self.replies), action, data
+        insort(self.history.local[d], event)
+        if day >= self.day:
+            self.apply_event(d, *event)
+        else:
+            self.history.rewind(self, d, day)
+            self.apply_event(d, *event, historical=True)
+            for later in self.history.following(d, day):
+                self.apply_event(d, *later, historical=True)
+            self.plan_cache.clear()
+        return 200, {"deployment": self.deployments[d]}
+
+    def advisory(self, action, aid, body):
+        day = body["day"]
+        if action == "advisories":
+            aid = body["advisory_id"]
+            if aid in self.advisories:
+                conflict("already_exists")
+            adv = dict(named(body), published_day=day, exploited_day=None,
+                       amended_day=None, withdrawn_day=None)
+            del adv["day"]
+        else:
+            adv = self.advisories[aid].copy()
+            if adv["withdrawn_day"] is not None:
+                conflict("withdrawn")
+            if action == "exploited":
+                if adv["exploited_day"] is not None:
+                    conflict("already_exploited")
+                since = body.get("since", day)
+                if since < adv["published_day"]:
+                    conflict("before_publication")
+                adv["exploited_day"] = since
+                self.history.flagged[aid] = day
+                self.risk.exploited |= self.risk.bit[aid]
+            elif action == "withdrawal":
+                adv["withdrawn_day"] = day
+            else:
+                adv.update({k: v for k, v in body.items() if k != "day"}, amended_day=day)
+        p = key(adv)
+        self.advisories[aid] = self.by_package[p][aid] = adv
+        if action != "exploited":
+            self.history.revise((day, len(self.replies)), adv)
+            self.risk.publish(aid, adv["severity"], day)
+            for d, inventory in self.inventory.items():
+                if p in inventory:
+                    self.reconcile(d, p, aid, adv, inventory[p], day)
+        return (201 if action == "advisories" else 200), {"advisory": adv}
+
+    def apply(self, action, target, body, actor="ops", generation=4):
+        day = body["day"]
+        earliest = self.day
+        if action == "scans" and generation >= 4:
+            earliest = max(self.day - 14, self.history.knowledge_floor)
+        if day < earliest:
             conflict("stale_time")
+        if action == "acceptances":
+            d, aid = body["deployment_id"], body["advisory_id"]
+            self.visible(actor, d)
+            if aid not in self.open[d]:
+                conflict("not_exposed")
+            self.history.accept(d, aid, day, body["until"])
+            self.transitions.add(body["until"] + 1)
+            return 201, {"acceptance": {"deployment_id": d, "advisory_id": aid,
+                                        "from": day, "until": body["until"]}}
         if action == "tokens":
             actor = body["role"] if "role" in body else "team/" + body["team_id"]
             if actor not in self.tokens:
@@ -141,46 +230,17 @@ class Fleet:
                 self.needs[package, order] = {
                     (eco, req["package"]): bounds(eco, req["range"]) for req in requires}
             return 201, {"release": dict(named(body), requires=requires)}
-        if action == "advisories":
-            aid, package = body["advisory_id"], key(body)
-            if aid in self.advisories:
-                conflict("already_exists")
-            adv = dict(named(body), published_day=day, exploited_day=None)
-            del adv["day"]
-            self.advisories[aid] = self.by_package[package][aid] = adv
-            self.risk.publish(aid, adv["severity"])
-            due = deadline(day, adv["severity"])
-            self.transitions.update((due - 4, due + 1))
-            for d, inventory in self.inventory.items():
-                if package in inventory and matches(inventory[package], adv):
-                    self.history.before(self, d, day)
-                    self.open[d][aid] = day, due
-                    self.risk.add(d, package, aid, due)
-            return 201, {"advisory": adv}
-        if action == "exploited":
-            adv = self.advisories[target]
-            if adv["exploited_day"] is not None:
-                conflict("already_exploited")
-            adv["exploited_day"] = day
-            self.risk.exploited |= self.risk.bit[target]
-            return 200, {"advisory": adv}
+        if action in ("advisories", "amendments", "exploited", "withdrawal"):
+            return self.advisory(action, target, body)
         if action == "plans":
             if day in self.plans:
                 conflict("already_planned")
             upgrades = plan(self, day, body["slots"])
             self.plans.add(day)
             return 201, {"plan": dict(body, upgrades=upgrades)}
-        if action == "scans":
-            self.scan(target, body)
-        else:
-            self.history.before(self, target, day)
-            settings = {k: v for k, v in body.items() if k != "day"}
-            if any(self.deployments[target][k] != v for k, v in settings.items()):
-                self.plan_cache.clear()
-                self.deployments[target].update(settings)
-        return 200, {"deployment": self.deployments[target]}
+        return self.update_deployment(target, action, body)
 
-    def write(self, actor, key, action, target, body, generation=3):
+    def write(self, actor, key, action, target, body, generation=4):
         identity = actor, key
         signature = action, target, body
         if identity in self.replies:
@@ -189,13 +249,17 @@ class Fleet:
                 conflict("idempotency_key_reuse")
             return answer, False
         try:
-            status, obj = self.apply(action, target, body, actor)
-            if action in ("releases", "advisories", "exploited", "yanks"):
+            status, obj = self.apply(action, target, body, actor, generation)
+            if action in ("releases", "advisories", "exploited", "yanks", "amendments",
+                          "withdrawal", "acceptances"):
                 self.plan_cache.clear()
-            self.day = body["day"]
+            self.day = max(self.day, body["day"])
             self.summary_cache = None
         except Problem as error:
             status, obj = error.status, error.body
+        if generation < 4 and "advisory" in obj:
+            obj = {"advisory": {k: v for k, v in obj["advisory"].items()
+                                if k not in ("amended_day", "withdrawn_day")}}
         if generation < 3 and "release" in obj:
             del obj["release"]["requires"]
         answer = status, encode(legacy_reply(obj) if generation == 1 else obj)
@@ -227,12 +291,22 @@ class Fleet:
         require(self.history.floor <= day <= self.day)
         return day
 
+    def read_days(self, query):
+        day = self.as_of(query)
+        known = None
+        if "known" in query:
+            value = query["known"]
+            require("as_of" in query and value.isascii() and value.isdecimal())
+            known = int(value)
+            require(max(day, self.history.knowledge_floor) <= known <= self.day)
+        return day, known
+
     def deployment(self, d, day):
         past = self.history.at(d, day)
         return past.row if past else self.deployments[d]
 
     def exposures(self, actor, query):
-        require(query.keys() <= {"limit", "after", "deployment_id", "ecosystem", "as_of"})
+        require(query.keys() <= {"limit", "after", "deployment_id", "ecosystem", "as_of", "known"})
         eco = query.get("ecosystem")
         require(eco is None or eco in ECOSYSTEMS)
         if "deployment_id" in query:
@@ -249,12 +323,12 @@ class Fleet:
         if "after" in query:
             cursor = tuple(query["after"].split("/"))
             require(len(cursor) == 2 and all(ID.fullmatch(x) for x in cursor))
-        day = self.as_of(query)
+        day, known = self.read_days(query)
         rows = []
         for d in deployments:
             if d < cursor[0] or actor not in ("ops", "team/" + self.deployments[d]["team_id"]):
                 continue
-            past = self.history.at(d, day)
+            past = self.history.at(d, day, known)
             held = past.opened if past else self.open[d]
             inventory = past.inventory if past else self.inventory[d]
             via = past.via if past else self.via[d]
@@ -268,20 +342,25 @@ class Fleet:
                     return dict(exposures=rows, has_more=True)
                 opened, due = held[a]
                 p = key(adv)
+                until = self.history.until(d, a, day)
+                since = adv["exploited_day"]
+                flagged = since is not None and since <= day and (
+                    known is None or self.history.flagged[a] <= known)
                 rows.append(dict(deployment_id=d, advisory_id=a, ecosystem=p[0], package=p[1],
                                  version=inventory[p], via=via[p], opened_day=opened,
-                                 fix_by=due, exploited=adv["exploited_day"] is not None and adv["exploited_day"] <= day,
-                                 overdue=day > due))
+                                 fix_by=due, exploited=flagged, accepted_until=until,
+                                 overdue=day > due and until is None))
         return dict(exposures=rows, has_more=False)
 
-    def summary(self, day):
+    def summary(self, day, known=None):
         if day == self.day and self.summary_cache is not None:
             return self.summary_cache
         flags = self.risk.exploited
         if day != self.day:
             flags = sum(self.risk.bit[a] for a, adv in self.advisories.items()
-                        if adv["exploited_day"] is not None and adv["exploited_day"] <= day)
-        result = self.risk.summary(day, self.deployments, self.history, flags)
+                        if adv["exploited_day"] is not None and adv["exploited_day"] <= day
+                        and (known is None or self.history.flagged[a] <= known))
+        result = self.risk.summary(day, self.deployments, self.history, flags, known)
         if day == self.day:
             self.summary_cache = result
         return result

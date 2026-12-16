@@ -1,4 +1,5 @@
 """Index open advisories by deadline for bulk scoring and summary queries."""
+from bisect import bisect_right
 from collections import defaultdict
 
 
@@ -11,11 +12,20 @@ class Risk:
         # counts sum the exact severities of an arbitrary set of advisories.
         self.planes = [0] * 7
 
-    def publish(self, aid, severity):
-        mask = self.bit[aid] = 1 << len(self.bit)
+        self.dates = []
+        self.values = []
+
+    def publish(self, aid, severity, day=0):
+        mask = self.bit.setdefault(aid, 1 << len(self.bit))
         for i in range(len(self.planes)):
             if severity & (1 << i):
                 self.planes[i] |= mask
+            else:
+                self.planes[i] &= ~mask
+        if not self.dates or self.dates[-1] != day:
+            self.dates.append(day)
+            self.values.append(None)
+        self.values[-1] = tuple(self.planes)
 
     def add(self, d, package, aid, due):
         dates = self.deadlines[d][package]
@@ -29,18 +39,22 @@ class Risk:
         if not dates:
             del self.deadlines[d][package]
 
-    def severity(self, mask):
-        return sum((mask & plane).bit_count() << i for i, plane in enumerate(self.planes))
+    def severity(self, mask, planes):
+        return sum((mask & plane).bit_count() << i for i, plane in enumerate(planes))
 
-    def weight(self, mask, flags=None):
+    def weight(self, mask, flags=None, planes=None):
         if not mask:
             return 0
-        return self.severity(mask) + 9 * self.severity(mask & (self.exploited if flags is None else flags))
+        planes = self.planes if planes is None else planes
+        flags = self.exploited if flags is None else flags
+        return self.severity(mask, planes) + 9 * self.severity(mask & flags, planes)
 
-    def summary(self, day, deployments, history, flags):
+    def summary(self, day, deployments, history, flags, known):
+        i = bisect_right(self.dates, day)
+        planes = self.values[i - 1] if i else ()
         total = late = flagged = risk = 0
         for d, row in deployments.items():
-            past = history.at(d, day)
+            past = history.at(d, day, known)
             if past:
                 row = past.row
                 dates = past.deadlines
@@ -53,9 +67,11 @@ class Risk:
                 if day > due:
                     overdue |= mask
             total += active.bit_count()
+            excluded = history.accepted(d, day, self.bit)
+            overdue &= ~excluded
             late += overdue.bit_count()
             flagged += (active & flags).bit_count()
             risk += row["criticality"] * (
-                self.weight(active, flags) + 4 * self.weight(overdue, flags))
+                self.weight(active & ~excluded, flags, planes) + 4 * self.weight(overdue, flags, planes))
         return dict(day=day, open_exposures=total, overdue=late,
                     exploited_open=flagged, risk=risk)

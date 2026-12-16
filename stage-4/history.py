@@ -33,24 +33,101 @@ class Record(NamedTuple):
 
 
 class History:
+    """Effective-day records plus the prior answers changed by late scans."""
     def __init__(self):
-        self.floor = 0
+        self.floor = self.knowledge_floor = 0
         self.starts = defaultdict(list)
         self.versions = defaultdict(list)
+        self.superseded = defaultdict(list)
+        self.local = defaultdict(list)
+        self.updates = []
+        self.revisions = defaultdict(list)
+        self.flagged = {}
+        self.acceptances = defaultdict(dict)
+
+    def revise(self, moment, adv):
+        self.updates.append((*moment, "revision", adv))
+        self.revisions[adv["advisory_id"]].append((moment, adv))
+
+    def revision(self, aid, moment):
+        revisions = self.revisions[aid]
+        i = bisect_right(revisions, (moment,))  # scans never tie a revision's sequence
+        return revisions[i - 1][1] if i else None
+
+    def accept(self, d, aid, day, until):
+        intervals = self.acceptances[d].setdefault(aid, [])
+        # Only extensions of the running maximum change an answer.
+        if not intervals or until > intervals[-1][1]:
+            intervals.append((day, until))
+
+    def until(self, d, aid, day):
+        intervals = self.acceptances.get(d, {}).get(aid)
+        if intervals:
+            i = bisect_right(intervals, (day + 1,))
+            if i and intervals[i - 1][1] >= day:
+                return intervals[i - 1][1]
+        return None
+
+    def accepted(self, d, day, bits):
+        mask = 0
+        for aid in self.acceptances.get(d, ()):
+            if self.until(d, aid, day) is not None:
+                mask |= bits[aid]
+        return mask
+
+    @staticmethod
+    def snapshot(fleet, d):
+        dates = {}
+        for group in fleet.risk.deadlines.get(d, {}).values():
+            for due, mask in group.items():
+                dates[due] = dates.get(due, 0) | mask
+        return Record(fleet.deployments[d].copy(), fleet.inventory[d], fleet.via[d],
+                      fleet.open[d].copy(), tuple(dates.items()))
 
     def before(self, fleet, d, day):
         # Save at most one predecessor per deployment and effective day.
         if day == 0 or (self.starts[d] and self.starts[d][-1] == day):
             return
         self.starts[d].append(day)
-        dates = {}
-        for group in fleet.risk.deadlines.get(d, {}).values():
-            for due, mask in group.items():
-                dates[due] = dates.get(due, 0) | mask
-        self.versions[d].append(Record(fleet.deployments[d].copy(), fleet.inventory[d],
-                                       fleet.via[d], fleet.open[d].copy(), tuple(dates.items())))
+        self.versions[d].append(self.snapshot(fleet, d))
 
-    def at(self, d, day):
+    def at(self, d, day, known=None):
+        if known is not None:
+            changes = self.superseded.get((d, day), ())
+            i = bisect_right(changes, (known + 1,))
+            if i < len(changes):
+                return changes[i][1]
         transitions = self.starts.get(d, ())
         i = bisect_right(transitions, day)
         return self.versions[d][i] if i < len(transitions) else None
+
+    def rewind(self, fleet, d, day):
+        """Return to the end of day, just before inserting the new scan.
+        Save the previous knowledge once per arrival day. Only days in the
+        14-day correction window can change for a past knowledge query.
+        """
+        current = self.snapshot(fleet, d)
+        for when in range(day, fleet.day):
+            changes = self.superseded[d, when]
+            if not changes or changes[-1][0] != fleet.day:
+                changes.append((fleet.day, self.at(d, when) or current))
+        prior = self.at(d, day)
+        if prior:
+            i = bisect_right(self.starts[d], day)
+            del self.starts[d][i:]
+            del self.versions[d][i:]
+            fleet.deployments[d] = prior.row.copy()
+            fleet.inventory[d] = prior.inventory
+            fleet.via[d] = prior.via
+            fleet.open[d] = prior.opened.copy()
+            fleet.risk.deadlines.pop(d, None)
+            for aid, (_, due) in prior.opened.items():
+                adv = fleet.advisories[aid]
+                fleet.risk.add(d, (adv["ecosystem"], adv["package"]), aid, due)
+
+    def following(self, d, day):
+        # Sequence numbers are unique within a journal. Both inputs are
+        # ordered by effective day, then acceptance order.
+        local = self.local[d]
+        return sorted(local[bisect_right(local, (day + 1,)):] +
+                      self.updates[bisect_right(self.updates, (day + 1,)):])
