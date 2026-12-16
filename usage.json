@@ -1,0 +1,16 @@
+{
+  "workspace": "/workspace/band-work/result-10",
+  "sessions": 4,
+  "models": {
+    "gpt-6.2-sol": {
+      "input": 1928699,
+      "cache_write": 0,
+      "cache_read": 344508343,
+      "output": 584269,
+      "first": "2026-12-16T08:43:48.767Z",
+      "last": "2026-12-16T10:41:15.245Z",
+      "sessions": 4
+    }
+  },
+  "note": "Recorded by hand from the four Codex seat session logs. All seats ran gpt-6.2-sol. input is uncached input (total input 346,437,042 minus 344,508,343 cached). Output includes 191,809 reasoning tokens."
+}
