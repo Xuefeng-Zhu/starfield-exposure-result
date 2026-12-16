@@ -1,5 +1,6 @@
 """Current projections of the reset and the durable stream of writes."""
 from collections import defaultdict
+import json
 
 from history import History, origins
 from policy import plan
@@ -201,6 +202,21 @@ class Fleet:
         answer = status, encode(legacy_reply(obj) if generation == 1 else obj)
         self.replies[identity] = signature, answer
         return answer, True
+
+    def restore_plan(self, key, body, reply):
+        document = json.loads(reply)
+        day = body["day"]
+        identity = "ops", key
+        require(identity not in self.replies and day >= self.day and day not in self.plans)
+        require(type(document) is dict and document.keys() == {"plan"})
+        saved = document["plan"]
+        require(type(saved) is dict and saved.keys() == {"day", "slots", "upgrades"})
+        require(saved["day"] == day and saved["slots"] == body["slots"])
+        require(isinstance(saved["upgrades"], list))
+        self.plans.add(day)
+        self.day = day
+        self.summary_cache = None
+        self.replies[identity] = (("plans", None, body), (201, reply))
 
     def as_of(self, query):
         if "as_of" not in query:

@@ -102,8 +102,8 @@ def replay(raw):
     fleet = Fleet(initial)
     for index, line in enumerate(lines):
         record = parse(line)
-        require(type(record) is list)
-        actor, key, action, target, body = record
+        require(type(record) is list and len(record) in (5, 6))
+        actor, key, action, target, body = record[:5]
         require(isinstance(key, str) and 1 <= len(key) <= 200)
         require(actor in fleet.tokens and allowed(actor, action))
         if action in ("changes", "scans"):
@@ -119,7 +119,15 @@ def replay(raw):
         if index < max(legacy, previous):
             require("requires" not in body)
         generation = 1 if index < legacy else 2 if index < previous else 3
-        _, fresh = fleet.write(actor, key, action, target, body, generation=generation)
+        if len(record) == 6:
+            require(generation == 3 and action == "plans")
+            decoder = zlib.decompressobj()
+            reply = decoder.decompress(base64.b64decode(record[5], validate=True), 4 * 1024 * 1024)
+            require(decoder.eof and not decoder.unused_data)
+            fleet.restore_plan(key, body, reply)
+            continue
+        answer, fresh = fleet.write(actor, key, action, target, body, generation=generation)
+        require(generation < 3 or action != "plans" or answer[0] != 201)
         if index + 1 == previous:
             fleet.history.floor = fleet.day
         require(fresh)
@@ -172,9 +180,13 @@ class Journal:
             self.archive, self.fleet = archive, fleet
 
     def submit(self, *entry):
-        line = encode(entry) + b"\n"
         answer, fresh = self.fleet.write(*entry)
         if fresh:
+            # Plans are decisions. Preserve the exact reply so recovery
+            # need not repeat months of dependency search.
+            if entry[2] == "plans" and answer[0] == 201:
+                entry += (base64.b64encode(zlib.compress(answer[1], 1)).decode(),)
+            line = encode(entry) + b"\n"
             try:
                 if self.stream.write(line) != len(line):
                     raise OSError("incomplete write")
