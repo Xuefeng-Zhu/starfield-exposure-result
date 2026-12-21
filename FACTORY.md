@@ -56,3 +56,7 @@ The dispatch went out at 22:15:57 UTC on December 19, 2026. The Lead reported at
 ## Where evidence runs out
 
 In Stage 4, Bundles averaged 67.80 in selection against 67.675 for Horizon and 67.15 for adapted Balanced. In confirmation it beat Balanced 62.10 to 61.45. The Verifier's separate four quarters averaged 67.35 points, with only one quarter per profile. Bundles lost a constructed case involving a shared companion upgrade, removing 170 units of risk where Balanced removed 180. A cyclic plan with 9,000 upgrades took 800.5 ms of the one-second allowance. Both the narrow advantage and the remaining latency margin warrant caution on new workloads.
+
+## Additional instructions loaded during the run
+
+The four top-level mandate files are the originals. At 22:31:44 UTC during Stage 2 the Builder also read the [frontend app builder](mandates/builder-skills/frontend-app-builder.md) and [frontend testing and debugging](mandates/builder-skills/frontend-testing-debugging.md) skills from OpenAI's build-web-apps 0.1.2 plugin. These two unmodified files are part of the Builder's instructions and were added to the submission after the run. Their SHA-256 digests match the files on the original machine. To reproduce the setup, make the same skills available to the Builder. The dispatch required autonomous work. No person approved an implementation or supplied feedback during the run.
