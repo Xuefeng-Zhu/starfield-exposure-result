@@ -1,0 +1,15 @@
+{
+  "workspace": "/srv/run28/workspace",
+  "sessions": 4,
+  "models": {
+    "gpt-6.3-astra": {
+      "input": 3415592,
+      "cache_write": 0,
+      "cache_read": 294429703,
+      "output": 402556,
+      "first": "2026-12-19T22:16:03.340Z",
+      "last": "2026-12-20T00:48:39.651Z",
+      "sessions": 4
+    }
+  }
+}

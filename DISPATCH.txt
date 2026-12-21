@@ -1,0 +1,39 @@
+@frankzhu94/fz94-lead-r28 Coordinate one four-stage Exposure run with @frankzhu94/fz94-builder-r28, @frankzhu94/fz94-analyst-r28 and @frankzhu94/fz94-verifier-r28. Lead starts. Others await assignment. Sole human input. Design autonomously. Never wait for humans.
+
+KIT=/srv/run28/workspace/starfield-buildathon-2026
+PYTHON="$KIT/.venv/bin/python"
+RESULT=/srv/run28/workspace/band-work/result-28
+EVIDENCE=/srv/run28/workspace/band-work/checks/r28
+PRIVATE=/srv/run28/workspace/band-work/r28-verifier-private
+
+One room, distinct Git identities. Verify mandates and factory-bin/gate.py against initial commit. Only verifier accesses PRIVATE. No prior runs, external memory or KIT edits. Keep secrets and private cases out of Git, Band and tool logs. Bound loads. Clean only your own resources by exact ID.
+
+Open $KIT/challenges/exposure/spec/stage-1.md through stage-4.md in order. Read each spec and simulator only after earlier tags. Automatic overshoot allowed. Never read graded suites or future material. Paste full task, current and inherited specs, supersessions and duties in every handoff including review and repair. Use real Band mentions and reciprocal replies. Confirm all parts.
+
+Start empty. Copy the previous folder forward. Extend only stage-N/ with standalone source, Dockerfile and RUN.md. No symlinks, nested repos or external product code. Meet all requirements including offline operation, 2 vCPU, 3 GiB, durability, concurrency and deadlines. Exercise required UI states and interactions in Chromium at 375 and 1280 px. Save screenshots.
+
+Hard stop 180 minutes from dispatch including report. Cumulative targets in elapsed minutes follow.
+End exploration 11/30/55/130. Nominate 15/36/66/146. Target acceptance 18/40/75/160. Keep 20 minutes for overruns, repairs, recheck and report. Lead posts UTC cutoffs and reserve use. Advance on acceptance. Carry spare time forward. Reprice serial work after timing it. Cut optional work then exploration to protect review. Draft in parallel. Run one check at a time.
+
+Maximize generalization and weighted score across four correct stages. Analyst explores freely on discovery data without per-trial approvals. Diagnose losses, test competing explanations and combinations, challenge the best draft on fresh cases. Continue while a useful test fits. For early closure report the next question, potential gain, cost and stopping reason.
+
+Use active world_N, play, audit and held.quarter_score. Reference is the specified starting policy. Incumbent is this room's accepted default minimally adapted for compliance, else reference. No future data or test-specific logic. Use disjoint seed pools for discovery, selection, confirmation and private checks.
+
+Before selection freeze controls, one or two distinct challengers, hashes, order, sample plan, cutoff and fallback. Pair on fresh default-size quarters. Allow play to diverge. Audit all. Measure duplicates once. Cover every active profile, at least three quarters total. Incomplete selection bars promotion. Replace invalid incumbent with reference. Fix broken reference and restart.
+
+Promotion requires higher mean clipped score than both controls, positive mean signed percentage saving vs reference and no paired drop over five points vs incumbent. Rank by total score tenths, then best minimum paired difference vs incumbent, then registered order. Confirm only the winner once under identical thresholds on two fresh seeds, standard and worst profile by mean paired score change vs incumbent (first on ties). No retuning or runner-up. Fallback requires complete valid incumbent pairs with positive mean signed selection saving, else use reference.
+
+Verifier independently compares ordinary startup to reference on unseen default-size pairs covering every active profile, at least three total. Audit both sides. Test maximum scale separately. Allow 1 s per response, 10 s for reset or import. All comparisons weight quarters equally. Log losses, savings, scores, worst pair, timing and failures. Zero reference loss requires zero loss, scores zero and omits the undefined ratio. Invalid or late formal trials score zero and disqualify the method. Incomplete evidence cannot qualify. Require positive private mean signed saving or exact parity for declared reference fallback. On quality failure step back to qualified incumbent then reference, skipping duplicates. Commit each replacement. Never tune on private results.
+
+Reconcile ledgers and calculations. Check setup, order and waits. Verifier seals sampling and assertions in a private Python zipapp with __main__.py and ledger.json mapping unique IDs to clauses and obligations. Before trials or current product commits including copy-forward, verifier commits only zipapp SHA-256 plus newline to seals/stage-N.sha256. Lead confirms full seal revision and digest. Authors branch from it and commit disjoint work. Preserve history and keep candidates reachable by RESULT branches.
+
+Zipapp takes a detached clone, N and a fresh existing evidence directory. Follow RUN.md in clean containers. Leave clone clean. Write logs and rows.json outside it with exactly the ledger IDs, each mapping to a boolean pass field and nonempty observed string with actual behaviour and evidence path. Exit nonzero on failure. Keep all attempts.
+
+Verifier runs serially from KIT with N, full candidate SHA, full seal commit SEAL, absolute SUITE under PRIVATE, unique ATTEMPT and clean separate HOST_CLONE at SHA.
+
+"$PYTHON" -m harness run --track exposure --repo "$HOST_CLONE" --stage "$N" --mode host --out "$EVIDENCE/$N/$SHA/$ATTEMPT/host"
+"$PYTHON" "$RESULT/factory-bin/gate.py" --repo "$RESULT" --kit "$KIT" --stage "$N" --track exposure --revision "$SHA" --seal "$SEAL" --suite "$SUITE" --out "$EVIDENCE/$N/$SHA/$ATTEMPT/gate"
+
+Lead and verifier match gate/passed.json to SHA, SEAL and digest. Require both exits 0, gate/official/report.json and host/report.json at SHA for exposure, correct modes, completed state, implementation and claimed stage N, share 1.0. Require matching verifier PASS. Only lead tags with git tag "accepted-$N" "$SHA".
+
+Retry infrastructure failures unchanged at fresh paths. Service timeouts are defects. For proven seal errors preserve history, correct faulty checks on pre-product history, confirm new seal, reapply identical product trees. Repair product blocks in new commits. Repeat full review on fresh private inputs. Stop on three product blocks in one stage, exhausted budget or unresolved blocker. Send one final report with tags, revisions, decisions, measurements, limits, contributions, elapsed time, evidence paths and any blocker.
