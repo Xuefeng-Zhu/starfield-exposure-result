@@ -1,26 +1,69 @@
-# Exposure · Run 39 · MillieMoon
+# Exposure · Run 39
 
-> Local review copy. Codex compiled this evidence index for Frank Zhu. The event requires the participant to write both final documents. Keep this copy private.
+**Four Band agents took a patch planner through four accepted stages in 147 minutes and 47 seconds.** Frank Zhu sent [one dispatch](room.json#L98) at 09:52:00 UTC on December 22, 2026. The Lead [tagged the final revision](room.json#L44328) at 12:19:47 UTC. All four seats ran [Codex with `gpt-6.3-astra`](usage.json).
 
-The four Band seats built a service that helps operators decide which software upgrades fit a maintenance window. A scan can arrive after the planner has acted. The final version keeps the observation date and arrival order separate so a late report can change the historical picture without changing what the operator knew when making the decision.
+Frank Zhu (@frankzhu94) · MillieMoon · Starfield Dark Factory Hackathon · Exposure track · [Band room](https://app.band.ai/rooms/28d1f937-705e-4e08-96ba-9f4ce2e257cd) · [Full session export](room.json)
 
-The [single dispatch](room.json#L98) started the run at 09:52:00 UTC on 22 December 2026. The Lead reported tagging the fourth release at 12:19:47 UTC, 147 minutes and 47 seconds later. The [final report](room.json#L44518) arrived at 12:20:41 UTC.
+## Should the operator retry a patch?
 
-| Stage | Service and launch instructions | Accepted commit | Independent checks | Verifier message |
-| --- | --- | --- | ---: | --- |
-| 1 | [Inventory, exposure and daily patch plans](stage-1/RUN.md) | `56869ee3` | 66/66 | [Review 100604](room.json#L9843) |
-| 2 | [Ecosystems, policy windows and operations dashboard](stage-2/RUN.md) | `75748fc2` | 157/157 | [Review 102705](room.json#L17613) |
-| 3 | [Dependency upgrades and historical inventory](stage-3/RUN.md) | `339a478a` | 203/203 | [Review 105512](room.json#L28830) |
-| 4 | [Late scans, revised advisories and accepted risk](stage-4/RUN.md) | `927a75ba` | 319/319 | [Review 121114](room.json#L44196) |
+A maintenance window opens. Yesterday’s upgrade has no confirming scan. Retrying might waste the last available slot. Skipping it might leave several deployments exposed because they depend on the same library.
 
-Each stage is a standalone service. For a local preview, build from the last stage and bind the test endpoints to loopback.
+Exposure tracks installed versions, calculates risk and proposes upgrades within the available slots. The final planner, **Caution**, considers whether one deployment has gone quiet or several on the same team have stopped reporting. A plan never changes the recorded inventory. Only a scan can do that.
+
+### A late scan changed the experiment
+
+The Analyst initially grouped deployments by the date on a scan. The [Lead spotted a problem](room.json#L37958). A report dated Tuesday could arrive on Thursday. Counting it on Tuesday would give Wednesday’s planner information it could not yet have.
+
+The [Builder explained the recorded order](room.json#L38100). The [Analyst reran the comparison](room.json#L38574) using only reports that had arrived before each decision. In one interrupted simulation, switching policy for one day (day 36) gave up a shared library retry for plain fixes and cost **513,963 additional loss units** by the end of the quarter. This was a discovery experiment. The team then tested competing retry rules on fresh quarters.
+
+## Where to check the result
+
+| Judging area | Evidence from Run 39 |
+| --- | --- |
+| Factory | The Verifier [committed the Stage 4 test digest](room.json#L33601) before either author committed product changes. The Lead [confirmed the digest](room.json#L33821). The [gate](factory-bin/gate.py) checked it against the candidate history. |
+| Exposure score | In the [independent Stage 4 review](room.json#L44196), Caution averaged **73.725 points** across four 90-day simulations. The lowest score was 71.7 on the standard profile. The organizers’ hidden score is unknown. |
+| Agent teamwork | The [Analyst handed off the policy hash](room.json#L40841). After forced stops on day 44, the [Builder reproduced 360 daily plans](room.json#L42844), 33,688 upgrades and the original loss in each of four simulations. |
+| App | The [Stage 2 review](room.json#L17613) recorded 28 masked Chromium screenshots across two widths. The [final review](room.json#L44196) repeated the browser checks alongside migration and recovery tests. |
+
+## Accepted stages
+
+Each folder builds independently. The Verifier checked the tagged commit in both host and isolated modes. Each mode returned a share of 1.0 on the organizer’s published checks. The private counts are cumulative and repeat earlier requirements.
+
+| Runbook | Added in this stage | Default planner | Revision | Private observations |
+| --- | --- | --- | --- | ---: |
+| [Stage 1](stage-1/RUN.md) | Inventory scans, exposure tracking and patch plans | `frozen_sparse` | `56869ee3` | [66/66](room.json#L9843) |
+| [Stage 2](stage-2/RUN.md) | Ecosystems, release calendars and dashboard | `target` | `75748fc2` | [157/157](room.json#L17613) |
+| [Stage 3](stage-3/RUN.md) | Dependency paths and end-of-day history | `anticipate` | `339a478a` | [203/203](room.json#L28830) |
+| [Stage 4](stage-4/RUN.md) | Late scans, advisory revisions and accepted risk | `caution` | `927a75ba` | [319/319](room.json#L44196) |
+
+[FACTORY.md](FACTORY.md) explains the [dispatch](DISPATCH.txt), role boundaries, selection rules, failure handling and costs. The four [seat mandates](mandates/) are unchanged. The Builder also read [two frontend skills](mandates/builder-skills/) during Stage 2. The repository includes copies for disclosure.
+
+## Run the Stage 4 service
+
+Start Docker, then run these commands from the submission root.
 
 ```sh
 cd stage-4
 docker build -t exposure-r39 .
-docker run --rm --cpus=2 --memory=3g -e PORT=8080 -p 127.0.0.1:8080:8080 exposure-r39
+docker run --cpus=2 --memory=3g -e PORT=8080 -p 127.0.0.1:8080:8080 exposure-r39
 ```
 
-Check `GET /health` and initialize the service with the organizer simulator. Open the [dashboard](http://127.0.0.1:8080/dashboard) with the operations token returned at reset. The [stage instructions](stage-4/RUN.md) describe how to keep state for recovery tests.
+Wait for HTTP 200 from `GET /health`. Use the [Exposure simulator](https://github.com/band-ai/starfield-buildathon-2026/tree/eaa253c6a54a2c5bb65bc094519f5508f76f1979/challenges/exposure) to initialize a fleet through `POST /_test/reset`. Open the [dashboard](http://127.0.0.1:8080/dashboard) and enter the `ops_token` that the caller supplied in the reset request. The reset returns HTTP 204 with no body. Filter exposures by ecosystem, then refresh. Keep test endpoints, tokens and exported snapshots private.
 
-The [factory evidence](FACTORY.md) connects the [Band room](https://app.band.ai/rooms/28d1f937-705e-4e08-96ba-9f4ce2e257cd), [original export](room.json), [mandates](mandates/), [dispatch](DISPATCH.txt), [seals](seals/) and [model usage](usage.json). The local paired benchmark scored **66.735** across 24 simulated quarters. The organizer's hidden score is unknown.
+To inspect a late correction, consider a day 6 scan that arrives on day 10. After the service accepts it, make two authorized reads on a fleet with that history.
+
+| Request | Question |
+| --- | --- |
+| `GET /summary?as_of=7` | What does the corrected record now show for day 7? |
+| `GET /summary?as_of=7&known=9` | What could the operator have known about day 7 by the end of day 9? |
+
+## Run the organizer checks
+
+Prepare the [organizer kit](https://github.com/band-ai/starfield-buildathon-2026/blob/eaa253c6a54a2c5bb65bc094519f5508f76f1979/docs/participant-guide.md) and activate its Python environment. From the kit root, set `RESULT` to the absolute path of a fresh clone of this repository.
+
+```sh
+python -m harness check "$RESULT" --track exposure
+python -m harness run --track exposure --repo "$RESULT" --all --mode isolated
+```
+
+The [seals](seals/) contain only digests. The published checks can run from this clone. Reproducing the private tests would also require the Verifier’s separate suites and inputs.
