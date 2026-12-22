@@ -4,6 +4,43 @@
 
 Frank Zhu (@frankzhu94) · MillieMoon · Starfield Dark Factory Hackathon · Exposure track · [Band room](https://app.band.ai/rooms/28d1f937-705e-4e08-96ba-9f4ce2e257cd) · [Full session export](room.json)
 
+**[Watch the demo (4:40)](https://www.youtube.com/watch?v=UeqlIimj7j0) · [View the presentation (PDF)](docs/Exposure-R39-Evidence.pdf)**
+
+### Stage 4 dashboard · Desktop (1280 px) and mobile (375 px)
+
+<p>
+  <a href="docs/dashboard/fleet-1280.png"><img src="docs/dashboard/fleet-1280.png" width="78%" alt="Desktop at 1280 px. Day 23 shows 244 open exposures, 5 overdue and 1 exploited."></a>
+  <a href="docs/dashboard/fleet-375.png"><img src="docs/dashboard/fleet-375.png" width="20%" alt="Mobile at 375 px. Day 23 shows 244 open exposures, 5 overdue and 1 exploited."></a>
+</p>
+
+These screenshots show the running service with the public simulator’s interrupted profile (seed 121, 42 deployments, 4 teams, 380 advisories). Day 23 follows 24 simulation steps. Select an image to view it at full size.
+
+<details>
+<summary>Invalid token, ecosystem filter and empty state at both widths</summary>
+
+**Invalid token** · The dashboard asks for a valid operations token and hides fleet data.
+
+<p>
+  <a href="docs/dashboard/invalid-token-1280.png"><img src="docs/dashboard/invalid-token-1280.png" width="78%" alt="Desktop at 1280 px. The operations token was rejected. Open fleet is available to retry."></a>
+  <a href="docs/dashboard/invalid-token-375.png"><img src="docs/dashboard/invalid-token-375.png" width="20%" alt="Mobile at 375 px. The operations token was rejected. Open fleet is available to retry."></a>
+</p>
+
+**Ecosystem filter** · Selecting <code>crane</code> narrows the list while the totals still cover the fleet.
+
+<p>
+  <a href="docs/dashboard/filtered-1280.png"><img src="docs/dashboard/filtered-1280.png" width="78%" alt="Desktop at 1280 px. The list shows only crane packages. Fleet totals still show 244 open exposures."></a>
+  <a href="docs/dashboard/filtered-375.png"><img src="docs/dashboard/filtered-375.png" width="20%" alt="Mobile at 375 px. The list shows only crane packages. Fleet totals still show 244 open exposures."></a>
+</p>
+
+**Empty state** · Immediately after reset, the dashboard shows zero open exposures.
+
+<p>
+  <a href="docs/dashboard/empty-1280.png"><img src="docs/dashboard/empty-1280.png" width="78%" alt="Desktop at 1280 px. Day 0 after reset. No open exposures."></a>
+  <a href="docs/dashboard/empty-375.png"><img src="docs/dashboard/empty-375.png" width="20%" alt="Mobile at 375 px. Day 0 after reset. No open exposures."></a>
+</p>
+
+</details>
+
 ## Should the operator retry a patch?
 
 A maintenance window opens. Yesterday’s upgrade has no confirming scan. Retrying might waste the last available slot. Skipping it might leave several deployments exposed because they depend on the same library.
