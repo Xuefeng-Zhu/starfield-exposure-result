@@ -15,12 +15,12 @@ header{background:#102f38;color:white}
 .bar,.brand,.heading,.tools,form,button,.field,.section-title{display:flex;align-items:center;gap:12px}
 .bar,.heading,.section-title{justify-content:space-between}
 .bar{height:68px;font-size:14px;color:#c1d7db}
-.brand{font-size:20px;font-weight:650;letter-spacing:-.6px;color:white;gap:10px}
+.brand{font-size:20px;font-weight:700;letter-spacing:-.6px;color:white;gap:10px}
 svg{flex:none}
 main{padding-top:37px;padding-bottom:70px}
 h1,h2,p,dl,dd{margin:0}
-h1{font-size:31px;font-weight:660;letter-spacing:-1.1px;line-height:1.2}
-h2{font-size:20px;letter-spacing:-.55px;font-weight:650}
+h1{font-size:31px;font-weight:700;letter-spacing:-1.1px;line-height:1.2}
+h2{font-size:20px;letter-spacing:-.55px;font-weight:700}
 p,dt,label{color:var(--sub)}
 .field{gap:8px}
 label{font-size:14px;font-weight:550}
@@ -53,7 +53,7 @@ body:not(.connected) #refresh{display:none}
 #metrics div{padding:0 24px;border-left:1px solid var(--line)}
 #metrics div:first-child{border:0}
 dt{font-size:14px;font-weight:520}
-dd{font-weight:640;font-size:clamp(22px,2.3vw,30px);letter-spacing:-.75px;margin-top:6px;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
+dd{font-weight:700;font-size:clamp(22px,2.3vw,30px);letter-spacing:-.75px;margin-top:6px;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
 #metrics div:nth-child(3) dd{color:#945000}
 #metrics div:nth-child(4) dd{color:#b32c42}
 .section-title{padding:21px 24px}
@@ -99,14 +99,23 @@ form{gap:8px}
 form .field{min-width:0;flex:1}
 input,select{width:100%}
 form{align-items:flex-end}
-#refresh{width:100%}
-#metrics{grid-template-columns:1fr 1fr;gap:18px 0;margin:20px 0;padding:17px 0}
+.connected .heading{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:14px 8px;align-items:center}
+.connected .tools{display:contents}
+.connected form{grid-row:2;grid-column:1/-1}
+#refresh{grid-column:2;grid-row:1;padding-inline:11px}
+@media(max-width:355px){h1{font-size:22px}}
+#metrics{grid-template-columns:1fr 1fr;gap:12px 0;margin:16px 0;padding:15px 0}
 #metrics div{padding-inline:16px}
 #metrics div:nth-child(odd){border:0}
-#metrics div:last-child{grid-column:span 2}
+#metrics div:last-child{grid-column:span 2;display:flex;align-items:center;justify-content:space-between;border-top:1px solid var(--line);padding-top:10px}
 dd{margin-top:2px;font-size:23px}
 dt{font-size:13px}
-.section-title{padding:16px;align-items:start;flex-direction:column}
+.section-title{padding:16px;gap:6px}
+.section-title h2{font-size:17px}
+.section-title .field{width:auto;min-width:0}
+.section-title label{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}
+.section-title select{padding-inline:8px}
+@media(max-width:355px){.section-title{align-items:stretch;flex-direction:column}}
 table,tbody{display:block}
 thead{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}
 tr{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:13px 12px;padding:16px;border-top:1px solid var(--line)}
@@ -194,11 +203,11 @@ function show(summary, page) {
   document.body.classList.add("connected");
 }
 let sequence = 0;
-function clearFleet() {
+function clearFleet(disconnect = true) {
   fleet.hidden = true;
   rows.replaceChildren();
   metrics.replaceChildren();
-  document.body.classList.remove("connected");
+  if (disconnect) document.body.classList.remove("connected");
 }
 async function refresh() {
   const request = ++sequence;
@@ -228,7 +237,7 @@ async function refresh() {
 token.addEventListener("input", () => {
   sequence++;
   busy.hidden = error.hidden = true;
-  clearFleet();
+  clearFleet(false);
 });
 byId("access").addEventListener("submit", event => { event.preventDefault(); refresh(); });
 byId("refresh").addEventListener("click",refresh);
